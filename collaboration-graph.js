@@ -120,7 +120,7 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 .cg-stat { display:flex; flex:0 0 auto; gap:4px; align-items:baseline; white-space:nowrap; }
 .cg-stat b { font-weight:650; font-size:12px; color:rgb(255 255 255 / .92); font-variant-numeric:tabular-nums; }
 .cg-team { position:absolute; font-size:12px; font-weight:650; color:var(--cg-soft); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-/* 归属光带：4px 半透明带，与关系线及流光共轨，两端由脚本按自身走向渐隐。 */
+/* 归属光带：3.2px 半透明轻光带，与关系线及流光共轨，两端由脚本按自身走向渐隐。 */
 .cg-ribbon { fill:none; stroke:var(--cg-ribbon); stroke-width:4; stroke-linecap:round; stroke-linejoin:round; }
 .cg-ribbon[data-live="true"] { stroke:var(--cg-ribbon-live); stroke-width:4; }
 .cg-edge { stroke:var(--cg-blue); stroke-width:1.1; stroke-linecap:round; stroke-linejoin:round; fill:none; }
@@ -226,21 +226,61 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 		var bx = tip[0] - ux * 7.2, by = tip[1] - uy * 7.2, nx = tip[0] - ux * 5.2, ny = tip[1] - uy * 5.2, px = -uy * 2.8, py = ux * 2.8;
 		return tip[0].toFixed(1) + "," + tip[1].toFixed(1) + " " + (bx + px).toFixed(1) + "," + (by + py).toFixed(1) + " " + nx.toFixed(1) + "," + ny.toFixed(1) + " " + (bx - px).toFixed(1) + "," + (by - py).toFixed(1);
 	}
-	/* 同轴 S 型水平切线三次贝塞尔：C1 = [a.x + reach * dir, a.y], C2 = [b.x - reach * dir, b.y]，
-	 * 两端严格水平切线进出卡片，C1 连续无反弓扭曲。 */
-	function curveReach(a, b) { return Math.max(48, Math.abs(b[0] - a[0]) * 0.48); }
-	function curveDirection(a, b) { return b[0] >= a[0] ? 1 : -1; }
-	function curveData(a, b) {
-		var dir = curveDirection(a, b), reach = curveReach(a, b);
-		return "M" + a[0] + " " + a[1] + " C" + (a[0] + reach * dir) + " " + a[1] + " " + (b[0] - reach * dir) + " " + b[1] + " " + b[0] + " " + b[1];
+	/* 主从曲线：始终输出单段标准三次贝塞尔（M sx sy C c1x c1y c2x c2y ex ey），
+	 * 兼容 Dashboard 渲染契约，同时把 route() 提供的 trunkX 走廊真正编进控制点几何：
+	 * - 有明确纵向落差（|dy| >= 18）时，起止控制点严格保持水平切线（c1y === a.y, c2y === b.y），
+	 *   并以 trunkX（含各成员 laneShift）为对称轴张开 c1x = tx + h * dir、c2x = tx - h * dir，
+	 *   其中 h <= sqrt(leftSpan * rightSpan) * 0.36 保证 x(t) 严格单调无回折，
+	 *   中段陡峭穿过各自车道对应的 trunk 走廊，还原「水平出主卡 → 沿走廊竖向分流 → 水平进成员卡」的走向；
+	 * - 纵向落差很小（|dy| < 18，含单成员或居中成员 dy === 0）时，单段水平切线会退化成直线；
+	 *   此时按拱高下限（14–24px，按跨度与 |dy| 平滑缩放）给控制点施加柔和的 y 拱弧，
+	 *   水平位置随 trunkX 两侧分布，保证肉眼清晰可见弧度且不与其他成员线碰撞。 */
+	function fmtNum(v) {
+		var n = Math.round(v * 100) / 100;
+		return Object.is(n, -0) ? "0" : String(n);
 	}
-	function cubicAt(a, b, t) {
-		var dir = curveDirection(a, b), reach = curveReach(a, b), c1 = [a[0] + reach * dir, a[1]], c2 = [b[0] - reach * dir, b[1]], mt = 1 - t;
-		return [mt * mt * mt * a[0] + 3 * mt * mt * t * c1[0] + 3 * mt * t * t * c2[0] + t * t * t * b[0], mt * mt * mt * a[1] + 3 * mt * mt * t * c1[1] + 3 * mt * t * t * c2[1] + t * t * t * b[1]];
+	function trunkControlPoints(a, b, trunkX, bowSign) {
+		var dx = b[0] - a[0], dy = b[1] - a[1], absDx = Math.abs(dx), absDy = Math.abs(dy);
+		var dir = dx >= 0 ? 1 : -1;
+		var minX = Math.min(a[0], b[0]), maxX = Math.max(a[0], b[0]);
+		var margin = Math.min(14, absDx * 0.18);
+		var rawTrunk = typeof trunkX === "number" && isFinite(trunkX) ? trunkX : (a[0] + b[0]) / 2;
+		var tx = absDx > margin * 2 ? Math.min(maxX - margin, Math.max(minX + margin, rawTrunk)) : (a[0] + b[0]) / 2;
+		var leftSpan = Math.abs(tx - a[0]), rightSpan = Math.abs(b[0] - tx);
+		if (absDy < 18) {
+			var span = Math.max(24, absDx);
+			var bow = Math.min(24, Math.max(14, span * 0.14)) * (1 - absDy / 28);
+			var sign = bowSign || (dy < 0 ? -1 : 1);
+			var arch = bow * sign;
+			var c1x = a[0] + Math.max(14, leftSpan * 0.72) * dir;
+			var c2x = b[0] - Math.max(14, rightSpan * 0.72) * dir;
+			var midY0 = (a[1] + b[1]) / 2;
+			var c1y = absDy > 0 ? midY0 + arch : a[1] + arch;
+			var c2y = absDy > 0 ? midY0 + arch : b[1] + arch;
+			return { p0: a, c1: [c1x, c1y], c2: [c2x, c2y], p3: b, trunkX: tx };
+		}
+		var pull = Math.min(Math.min(leftSpan, rightSpan) * 0.45, Math.sqrt(leftSpan * rightSpan) * 0.36);
+		var sc1x = tx + pull * dir;
+		var sc2x = tx - pull * dir;
+		return { p0: a, c1: [sc1x, a[1]], c2: [sc2x, b[1]], p3: b, trunkX: tx };
+	}
+	function segEval(seg, t) {
+		var mt = 1 - t;
+		return [
+			mt * mt * mt * seg.p0[0] + 3 * mt * mt * t * seg.c1[0] + 3 * mt * t * t * seg.c2[0] + t * t * t * seg.p3[0],
+			mt * mt * mt * seg.p0[1] + 3 * mt * mt * t * seg.c1[1] + 3 * mt * t * t * seg.c2[1] + t * t * t * seg.p3[1],
+		];
+	}
+	function curveData(a, b, trunkX, bowSign) {
+		var s = trunkControlPoints(a, b, trunkX, bowSign);
+		return "M" + fmtNum(s.p0[0]) + " " + fmtNum(s.p0[1]) + " C" + fmtNum(s.c1[0]) + " " + fmtNum(s.c1[1]) + " " + fmtNum(s.c2[0]) + " " + fmtNum(s.c2[1]) + " " + fmtNum(s.p3[0]) + " " + fmtNum(s.p3[1]);
+	}
+	function cubicAt(a, b, t, trunkX, bowSign) {
+		return segEval(trunkControlPoints(a, b, trunkX, bowSign), t);
 	}
 	/* 归属底轨与通信轨同轴同曲线（stroke 描边），以 M <startX> <startY> 开头，不再另画偏移轮廓。 */
-	function ribbonData(a, b) {
-		return curveData(a, b);
+	function ribbonData(a, b, trunkX, bowSign) {
+		return curveData(a, b, trunkX, bowSign);
 	}
 	/* 沿弦渐隐：光带两端各收 26px，线在卡边不会一刀截断。用的是 mask，不改几何、不改 stroke，
 	 * 所以 d 与状态配色都原样；角度按两端连线取，陡峭的长弧中段才不会被横向遮罩吃掉。
@@ -580,6 +620,13 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 			var index = lanes.get(key);
 			return ((index == null ? 2 : index) - 2) * LANE_GAP;
 		}
+		/* 小落差曲线的拱弧方向：按成员与主卡相对位置决定，靠上成员向上拱、靠下成员向下拱；
+		 * 仅 1 名成员或恰好居中时（dy ≈ 0）柔和向上拱，避免与下方成员线碰撞。 */
+		function bowSignFor(key) {
+			var keys = Array.from(nodes.keys()), index = keys.indexOf(key), count = keys.length;
+			if (count <= 1) return -1;
+			return index <= (count - 1) / 2 ? -1 : 1;
+		}
 		function buildNode(key, n) {
 			if (n.flow) return;
 			n.base = svg("path", "cg-ribbon"); n.base.dataset.key = key;
@@ -597,8 +644,8 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 			if (!n.flow || !geometry) return;
 			var points = route("@leader", key, 0);
 			if (!points) return;
-			var a = points[0], b = points[points.length - 1];
-			var d = ribbonData(a, b);
+			var a = points[0], b = points[points.length - 1], trunkX = points[1][0], bowSign = bowSignFor(key);
+			var d = ribbonData(a, b, trunkX, bowSign);
 			n.base.setAttribute("d", d);
 			applyTaper(n.base, a, b);
 			n.flowGlow.setAttribute("d", d);
@@ -611,9 +658,10 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 			var a = from === "@leader" ? main : nodes.get(from), b = to === "@leader" ? main : nodes.get(to);
 			if (!a || !b || !a.box || !b.box) return null;
 			var ab = a.box, bb = b.box, ay = ab.y + ab.height / 2, by = bb.y + bb.height / 2;
-			/* 主从沿用各自在主卡右缘的独立锚点（leaderAnchor）与成员左缘中点（by），两端水平切线进出。 */
+			/* 主从返回 4 点走廊路径：[起点, 走廊入点, 走廊出点, 终点]，trunkX 携带各成员 laneShift。
+			 * 往返通信时，反向（成员→主卡）与正向共享同一 trunkX，仅由 renderEdges 做 ±5px 平行分轨。 */
 			if (from === "@leader") { var x = geometry.trunk + laneShift(to), sy = leaderAnchor(to) ?? ay; return [[ab.x + ab.width, sy], [x, sy], [x, by], [bb.x, by]]; }
-			if (to === "@leader") { var rx = geometry.trunk - 22 - laneShift(from), ty = leaderAnchor(from) ?? by; return [[ab.x, ay], [rx, ay], [rx, by], [bb.x + bb.width, ty]]; }
+			if (to === "@leader") { var rx = geometry.trunk + laneShift(from), ty = leaderAnchor(from) ?? by; return [[ab.x, ay], [rx, ay], [rx, ty], [bb.x + bb.width, ty]]; }
 			/* 同伴：只给两端卡片右缘，曲率由 bulgeData 向外撑开。 */
 			return [[ab.x + ab.width, ay + 12], [bb.x + bb.width, by - 12]];
 		}
@@ -760,14 +808,18 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 					labelX = b[0] + bulge * 0.72 + 6;
 					labelY = (a[1] + b[1]) / 2;
 				} else {
-					/* 主 Agent 连线：单向关系与归属底轨/流光完全同轴；仅当同一成员同时存在往返两条边时做 ±5px 平行分轨。 */
+					/* 主 Agent 连线：单向关系与归属底轨/流光完全同轴（经同一 trunkX 走廊与拱向）；
+					 * 仅当同一成员同时存在往返两条边时做 ±5px 平行分轨。 */
+					var memberKey = m.from === "@leader" ? m.to : m.from;
 					var hasReverse = relations.has(m.to + "\u2192" + m.from);
 					var railOffset = hasReverse ? (m.from === "@leader" ? -5 : 5) : 0;
+					var trunkX = points[1][0];
+					var bowSign = bowSignFor(memberKey);
 					a = [points[0][0], points[0][1] + railOffset];
 					b = [points[points.length - 1][0], points[points.length - 1][1] + railOffset];
-					d = curveData(a, b);
-					near = cubicAt(a, b, 0.93);
-					var middle = cubicAt(a, b, 0.5);
+					d = curveData(a, b, trunkX, bowSign);
+					near = cubicAt(a, b, 0.93, trunkX, bowSign);
+					var middle = cubicAt(a, b, 0.5, trunkX, bowSign);
 					labelX = middle[0];
 					labelY = middle[1] + (hasReverse ? (m.from === "@leader" ? -16 : 16) : 0);
 				}

@@ -222,11 +222,11 @@ test("parallel members leave the leader card at separate junction points", () =>
 	f.graph.destroy();
 });
 
-test("leader-member curves stay coaxial for one-way dispatch, tangent-horizontal, and split +/-5px only on round-trip", () => {
+test("leader-member curves stay coaxial for one-way dispatch, tangent-horizontal through trunk corridor, and split +/-5px only on round-trip", () => {
 	const f = fixture(), key = (id: string) => `t\u0000${id}`;
 	const parseCubic = (d: string) => {
 		const m = /^M([-\d.]+) ([-\d.]+) C([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+)$/u.exec(d);
-		assert.ok(m, `期望标准水平切线三次贝塞尔路径: ${d}`);
+		assert.ok(m, `期望标准单段三次贝塞尔路径: ${d}`);
 		return m.slice(1).map(Number);
 	};
 	// 单向派发：.cg-edge 与 .cg-ribbon、.cg-flow、.cg-flow-glow、.cg-flow-head 完全同轴同曲线，且起止控制点保持水平切线（c1y === sy, c2y === ey）
@@ -249,7 +249,17 @@ test("leader-member curves stay coaxial for one-way dispatch, tangent-horizontal
 	assert.equal(Number(portsA[1].getAttribute("cy")), ey);
 	assert.equal(c1y, sy, "起点控制点 y 与起点 y 齐平，保证水平切线出卡");
 	assert.equal(c2y, ey, "终点控制点 y 与终点 y 齐平，保证水平切线入卡");
-	assert.ok(c1x > sx && c2x < ex, "S 型曲线控制点在水平跨度内");
+	assert.ok(c1x > sx && c1x < ex && c2x > sx && c2x < ex, "S 型曲线控制点落在水平跨度内");
+	// 控制点以各成员对应的 trunk 走廊为中心对称张开，不同 laneShift 的并行成员经过不同走廊 x
+	const ribbonC = f.root.querySelectorAll(".cg-ribbon").find((n) => n.dataset.key === key("c"))!;
+	const cNums = parseCubic(String(ribbonC.getAttribute("d")));
+	assert.notEqual((c1x + c2x) / 2, (cNums[2] + cNums[4]) / 2, "不同车道的成员曲线以各自 trunkX 走廊为中心错开");
+	// 齐平/单成员场景（dy === 0）：路径不得退化成水平直线，必须具备可见的 y 拱弧偏移
+	const ribbonMid = f.root.querySelectorAll(".cg-ribbon").find((n) => n.dataset.key === key("b"))!;
+	const midNums = parseCubic(String(ribbonMid.getAttribute("d")));
+	assert.equal(midNums[1], midNums[7], "3 成员时的中间成员起止 y 齐平（dy === 0）");
+	assert.ok(Math.abs(midNums[3] - midNums[1]) >= 10, "dy === 0 时控制点 y 仍有可测的拱弧偏移，不再退化成水平直线");
+	assert.ok(Math.abs(midNums[5] - midNums[7]) >= 10, "dy === 0 时双控制点共同形成柔和拱弧");
 	// 同成员同时存在回报反向边：两条边才做 ±5px 平行分轨，防止箭头对撞
 	f.graph.communication(f.message({ from: key("a"), to: "@leader", kind: "report", status: "DELIVERED" }), false);
 	const edges = f.root.querySelectorAll(".cg-edge");
@@ -260,6 +270,7 @@ test("leader-member curves stay coaxial for one-way dispatch, tangent-horizontal
 	assert.equal(backNums[7], sy + 5, "双向时从→主在主卡端微移 +5px");
 	assert.equal(outNums[7], ey - 5, "双向时主→从在成员端微移 -5px");
 	assert.equal(backNums[1], ey + 5, "双向时从→主在成员端微移 +5px");
+	assert.ok(Math.abs(((outNums[2] + outNums[4]) / 2) - ((backNums[2] + backNums[4]) / 2)) < 0.02, "往返双轨共享同一成员的 trunk 走廊 x，呈平行双轨");
 	f.graph.destroy();
 });
 
