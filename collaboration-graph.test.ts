@@ -9,7 +9,11 @@ class Element {
 	children: Element[] = [];
 	parentNode?: Element;
 	className = "";
-	textContent = "";
+	/* 与真 DOM 一致：textContent = 自身文本 + 子节点文本。动作行会把工具名放进子 span，
+	 * 裸字段会让父节点的 textContent 只剩前半句，所以这里必须是访问器。 */
+	private text = "";
+	get textContent() { return this.text + this.children.map((child) => child.textContent).join(""); }
+	set textContent(value: string) { this.text = String(value); for (const child of [...this.children]) child.remove(); }
 	dataset: Record<string, string> = {};
 	style: Record<string, string> = {};
 	attributes = new Map<string, string>();
@@ -75,6 +79,7 @@ test("keyed nodes stay stable during streamed updates; click selection is keyboa
 
 test("leader status remains unknown until an actual independent state arrives", () => {
 	const f = fixture();
+	assert.equal(f.root.querySelectorAll(".cg-name")[0].textContent, "Leader");
 	assert.equal(f.root.querySelectorAll(".cg-badge")[0].textContent, "未获取");
 	f.graph.setLeaderState({ status: "IDLE", tools: [] });
 	assert.equal(f.root.querySelectorAll(".cg-badge")[0].textContent, "空闲");
@@ -88,6 +93,11 @@ test("actions contain whitelisted phases/tool names, never task or thought bodie
 	assert.equal(f.root.querySelectorAll(".cg-action")[1].textContent, "等待阶段事件");
 	f.graph.update([{ ...f.members[0], status: "IDLE", communication: { active: true, status: "RUNNING", label: "执行工具", detail: "read" } }]);
 	assert.equal(f.root.querySelectorAll(".cg-action")[1].textContent, "回答同伴 · 执行工具 · read");
+	/* 动作分两级：阶段留正文，工具名收进更小更淡的 span；两者拼回的字面量与原串一致。 */
+	assert.deepEqual(f.root.querySelectorAll(".cg-action")[1].children.map((child) => child.className), ["cg-action-tool"], "工具名单独放进 .cg-action-tool");
+	assert.equal(f.root.querySelectorAll(".cg-action-tool")[0].textContent, " · read", "span 只带分隔符与工具名");
+	assert.match(SOURCE, /\.cg-action-tool \{[^}]*font-size:11px/u, "工具名比动作小一级");
+	assert.match(SOURCE, /\.cg-action-tool \{[^}]*opacity:\.72/u, "工具名比动作淡一级");
 	assert.equal(f.root.querySelectorAll(".cg-badge")[1].textContent, "运行中");
 	f.graph.update([{ ...f.members[0], status: "IDLE" }]); assert.equal(f.root.querySelectorAll(".cg-action")[1].textContent, "当前无活动任务"); f.graph.destroy();
 });
@@ -146,7 +156,7 @@ test("parallel active members ride separate lanes on one shared beat", () => {
 	const f = fixture(), flowFor = (key: string) => f.flows().find((n: Element) => n.dataset.key === key)!;
 	const active = ["t\u0000a", "t\u0000b", "t\u0000c"].map(flowFor);
 	const paths = new Set(active.map((flow) => flow.getAttribute("d")));
-	assert.equal(paths.size, 3, "并行的三条丝带各占一条车道，不重叠");
+	assert.equal(paths.size, 3, "并行的三条同轴导轨各有独立起止锚点，不重叠");
 	const delay = active.map((flow) => flow.style.animationDelay);
 	assert.ok(delay.every((value) => value === delay[0]), `同一节拍：${delay.join(",")}`);
 	assert.match(delay[0]!, /^-\d+ms$/u);
@@ -176,6 +186,29 @@ test("every running member keeps its pulse even when an edge carries a queued me
 	f.graph.destroy();
 });
 
+test("accepted dispatches stay equally live until selection; unrelated parallel work dims without muting", () => {
+	const f = fixture();
+	const [a, b, c] = f.members.map((member) => member.key);
+	const roster = [f.members[0], f.members[1], { ...f.members[2], status: "IDLE" }];
+	f.graph.update(roster, null);
+	for (const to of [a, b, c]) f.graph.communication(f.message({ from: "@leader", to, kind: "dispatch", status: "ACCEPTED" }));
+	const waves = f.flows().filter((n) => n.dataset.key);
+	assert.deepEqual(waves.filter((n) => n.dataset.active).map((n) => n.dataset.key), [a, b]);
+	assert.deepEqual(f.root.querySelectorAll(".cg-edge-label").map((n) => n.textContent), Array(3).fill("派发 · 已接受"));
+	const layers = [waves, f.flows().filter((n) => !n.dataset.key), ...[".cg-ribbon", ".cg-edge", ".cg-arrow", ".cg-edge-label"].map((selector) => f.root.querySelectorAll(selector))];
+	for (const layer of layers) {
+		assert.equal(layer.length, 3);
+		assert.deepEqual(layer.map((n) => [n.dataset.muted, n.dataset.secondary]), Array(3).fill([undefined, undefined]));
+	}
+	f.graph.update(roster, a);
+	for (const layer of layers) {
+		assert.deepEqual(layer.map((n) => [n.dataset.muted, n.dataset.secondary]), [[undefined, undefined], [undefined, "true"], ["true", undefined]]);
+	}
+	assert.equal(waves[1].dataset.active, "true");
+	assert.deepEqual(f.root.querySelectorAll(".cg-node").slice(1).map((n) => n.getAttribute("aria-pressed")), ["true", "false", "false"]);
+	f.graph.destroy();
+});
+
 test("parallel members leave the leader card at separate junction points", () => {
 	const f = fixture();
 	const start = (id: string) => {
@@ -186,6 +219,88 @@ test("parallel members leave the leader card at separate junction points", () =>
 	const a = start("a"), b = start("b");
 	assert.notEqual(a, b, "两名并行成员在主 Agent 卡上各有交点");
 	assert.ok(Math.abs(a - b) > 10, "交点间距足够看出两条线分开");
+	f.graph.destroy();
+});
+
+test("leader-member curves stay coaxial for one-way dispatch, tangent-horizontal, and split +/-5px only on round-trip", () => {
+	const f = fixture(), key = (id: string) => `t\u0000${id}`;
+	const parseCubic = (d: string) => {
+		const m = /^M([-\d.]+) ([-\d.]+) C([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+)$/u.exec(d);
+		assert.ok(m, `期望标准水平切线三次贝塞尔路径: ${d}`);
+		return m.slice(1).map(Number);
+	};
+	// 单向派发：.cg-edge 与 .cg-ribbon、.cg-flow、.cg-flow-glow、.cg-flow-head 完全同轴同曲线，且起止控制点保持水平切线（c1y === sy, c2y === ey）
+	f.graph.communication(f.message({ from: "@leader", to: key("a"), kind: "dispatch", status: "ACCEPTED" }), false);
+	const ribbonA = f.root.querySelectorAll(".cg-ribbon").find((n) => n.dataset.key === key("a"))!;
+	const flowA = f.root.querySelectorAll(".cg-flow").find((n) => n.dataset.key === key("a"))!;
+	const glowA = f.root.querySelectorAll(".cg-flow-glow").find((n) => n.dataset.key === key("a"))!;
+	const headA = f.root.querySelectorAll(".cg-flow-head").find((n) => n.dataset.key === key("a"))!;
+	const portsA = f.root.querySelectorAll(".cg-port").filter((n) => n.dataset.key === key("a"));
+	const edgeOut = f.root.querySelectorAll(".cg-edge")[0];
+	assert.equal(edgeOut.getAttribute("d"), ribbonA.getAttribute("d"), "单向派发关系线与归属底轨完全共轨");
+	assert.equal(flowA.getAttribute("d"), ribbonA.getAttribute("d"), "活动流光与归属底轨完全共轨");
+	assert.equal(glowA.getAttribute("d"), ribbonA.getAttribute("d"), "柔光微晕层与归属底轨完全共轨");
+	assert.equal(headA.getAttribute("d"), ribbonA.getAttribute("d"), "头脉冲粒子层与归属底轨完全共轨");
+	assert.equal(portsA.length, 2, "每条主从同轴导轨拥有起止两个端点锚点");
+	const [sx, sy, c1x, c1y, c2x, c2y, ex, ey] = parseCubic(String(edgeOut.getAttribute("d")));
+	assert.equal(Number(portsA[0].getAttribute("cx")), sx);
+	assert.equal(Number(portsA[0].getAttribute("cy")), sy);
+	assert.equal(Number(portsA[1].getAttribute("cx")), ex);
+	assert.equal(Number(portsA[1].getAttribute("cy")), ey);
+	assert.equal(c1y, sy, "起点控制点 y 与起点 y 齐平，保证水平切线出卡");
+	assert.equal(c2y, ey, "终点控制点 y 与终点 y 齐平，保证水平切线入卡");
+	assert.ok(c1x > sx && c2x < ex, "S 型曲线控制点在水平跨度内");
+	// 同成员同时存在回报反向边：两条边才做 ±5px 平行分轨，防止箭头对撞
+	f.graph.communication(f.message({ from: key("a"), to: "@leader", kind: "report", status: "DELIVERED" }), false);
+	const edges = f.root.querySelectorAll(".cg-edge");
+	assert.equal(edges.length, 2);
+	const outNums = parseCubic(String(edges[0].getAttribute("d")));
+	const backNums = parseCubic(String(edges[1].getAttribute("d")));
+	assert.equal(outNums[1], sy - 5, "双向时主→从微移 -5px");
+	assert.equal(backNums[7], sy + 5, "双向时从→主在主卡端微移 +5px");
+	assert.equal(outNums[7], ey - 5, "双向时主→从在成员端微移 -5px");
+	assert.equal(backNums[1], ey + 5, "双向时从→主在成员端微移 +5px");
+	f.graph.destroy();
+});
+
+test("platinum glow filter uses userSpaceOnUse across full canvas so single-member horizontal curves never clip", () => {
+	const f = fixture();
+	const findById = (node: Element, id: string): Element | null => {
+		if (node.getAttribute("id") === id) return node;
+		for (const child of node.children) {
+			const hit = findById(child, id);
+			if (hit) return hit;
+		}
+		return null;
+	};
+	const filter = findById(f.root, "cg-platinum-glow");
+	assert.ok(filter, "应存在 #cg-platinum-glow 柔光滤镜");
+	assert.equal(filter.getAttribute("filterUnits"), "userSpaceOnUse", "必须显式使用 userSpaceOnUse 避免水平路径被裁为空图");
+	const checkFilterBounds = () => {
+		const canvasWVal = parseFloat(f.canvas().style.width);
+		const canvasHVal = parseFloat(f.canvas().style.height);
+		assert.equal(filter.getAttribute("x"), "-24");
+		assert.equal(filter.getAttribute("y"), "-24");
+		assert.equal(Number(filter.getAttribute("width")), canvasWVal + 48, "滤镜宽覆盖整张画布与外扩边距");
+		assert.equal(Number(filter.getAttribute("height")), canvasHVal + 48, "滤镜高覆盖整张画布与外扩边距");
+	};
+	checkFilterBounds();
+	// 1 名成员场景：主卡与单成员水平居中齐平（sy === ey，包围盒 height === 0），三层流光与端点锚点均正确挂接
+	f.graph.update([f.members[0]]);
+	checkFilterBounds();
+	const singleKey = f.members[0].key;
+	const ribbon = f.root.querySelectorAll(".cg-ribbon").find((n) => n.dataset.key === singleKey)!;
+	const flow = f.root.querySelectorAll(".cg-flow").find((n) => n.dataset.key === singleKey)!;
+	const glow = f.root.querySelectorAll(".cg-flow-glow").find((n) => n.dataset.key === singleKey)!;
+	const head = f.root.querySelectorAll(".cg-flow-head").find((n) => n.dataset.key === singleKey)!;
+	const ports = f.root.querySelectorAll(".cg-port").filter((n) => n.dataset.key === singleKey);
+	assert.ok(ribbon && flow && glow && head, "1 名成员场景下主轨与三层流光节点均存在");
+	assert.equal(glow.getAttribute("d"), ribbon.getAttribute("d"));
+	assert.equal(head.getAttribute("d"), ribbon.getAttribute("d"));
+	assert.equal(glow.dataset.active, "true");
+	assert.equal(head.dataset.active, "true");
+	assert.equal(ports.length, 2, "1 名成员场景下起止锚点完整挂接");
+	assert.equal(ports[0].getAttribute("cy"), ports[1].getAttribute("cy"), "1 名成员水平路径起终点 y 一致（height === 0）");
 	f.graph.destroy();
 });
 
@@ -291,8 +406,8 @@ test("graphMetrics never lets the member column leave the canvas at any width", 
 		assert.equal(m.width, width, "分配器不改画布宽");
 	}
 	const at560 = metrics(560, true);
-	assert.deepEqual([at560.leaderW, at560.memberW, at560.memberRight], [196, 171, 428], "最小紧凑画布上两张卡仍分别是 196 / 171");
-	assert.deepEqual([metrics(980, false), metrics(820, true)].map((m) => [m.leaderX, m.leaderW, m.memberX, m.memberW, m.trunk]), [[28, 236, 420, 278, 340], [28, 196, 320, 250, 240]], "两个参考宽度还原改造前的坐标");
+	assert.deepEqual([at560.leaderW, at560.memberW, at560.memberRight], [196, 197, 454], "最小紧凑画布上两张卡仍分别是 196 / 197");
+	assert.deepEqual([metrics(980, false), metrics(820, true)].map((m) => [m.leaderX, m.leaderW, m.memberX, m.memberW, m.trunk]), [[28, 236, 420, 320, 340], [28, 196, 320, 288, 240]], "两个参考宽度还原参考坐标（成员列 320/288）");
 	f.graph.destroy();
 });
 
@@ -307,8 +422,8 @@ test("the graph root scales to the fitted size; node boxes stay unscaled", () =>
 	assert.equal(canvas.querySelectorAll(".cg-node").length, 4, "节点也在同一个被缩放的元素里");
 	const m = f.window.CollaborationGraph.graphMetrics(700, false), node = boxOf(f, 1);
 	assert.equal(node.left, m.memberX, "成员列左缘按画布宽等比分配（700 → 300）");
-	assert.equal(node.width, m.memberW, "成员卡宽按画布宽等比分配（700 → 199）");
-	assert.equal(node.left, 300); assert.equal(node.width, 199);
+	assert.equal(node.width, m.memberW, "成员卡宽按画布宽等比分配（700 → 229）");
+	assert.equal(node.left, 300); assert.equal(node.width, 229);
 	assert.equal(f.root.querySelectorAll(".cg-node")[1].style.transform ?? "", "", "节点自身不缩放");
 	f.graph.destroy();
 });
@@ -345,7 +460,7 @@ test("half-screen container (698px) fits with scale 1 and no horizontal overflow
 	assert.equal(node.left, m.memberX); assert.equal(node.width, m.memberW);
 	assert.ok(node.left + node.width <= 698, "成员卡完整落在画布内");
 	assert.ok(card.left + card.width < node.left, "主卡与成员卡不重叠");
-	assert.equal(m.memberW, 198, "698 下成员卡宽 198，仍可读");
+	assert.equal(m.memberW, 228, "698 下成员卡宽 228，名字与角色标签排得开");
 	f.graph.destroy();
 });
 
@@ -353,11 +468,11 @@ test("wide container keeps the pre-change 980 layout; mid and compact widths ref
 	const f = fixture();
 	assert.equal(canvasW(f), 980, "1200 宽容器：画布仍是 980");
 	assert.equal(scaleOf(f), 1);
-	assert.deepEqual([boxOf(f, 0).left, boxOf(f, 0).width, boxOf(f, 1).left, boxOf(f, 1).width], [28, 236, 420, 278], "与改造前坐标一致");
+	assert.deepEqual([boxOf(f, 0).left, boxOf(f, 0).width, boxOf(f, 1).left, boxOf(f, 1).width], [28, 236, 420, 320], "主卡列不变，成员列加宽到 320");
 	f.resize(900);
 	assert.equal(canvasW(f), 900, "900 ≥ 640：画布跟着容器收窄到 900");
 	assert.equal(scaleOf(f), 1, "仍不需要缩放");
-	assert.equal(boxOf(f, 1).left + boxOf(f, 1).width, 641, "成员列按比例前移");
+	assert.equal(boxOf(f, 1).left + boxOf(f, 1).width, 680, "成员列按比例前移");
 	f.resize(480);
 	assert.equal(canvasW(f), 560, "480 < 640：紧凑画布被 560 下限顶住");
 	close(scaleOf(f), 0.857, "480/560 = 0.857，靠缩放铺满");
@@ -431,7 +546,7 @@ test("edge labels stay inside the compact canvas instead of being clipped", () =
 test("compact floor holds 196/168 hard, scales below 560, and the leader text never collapses", () => {
 	const f = fixture(), LEADER_H = 146;
 	// 假 DOM 没有排版引擎，量的是「防塌陷」规则本身：行不缩、计数整组换行、数字+标签不拆字。
-	assert.match(SOURCE, /\.cg-heading,\.cg-role,\.cg-stats,\.cg-action \{ flex-shrink:0; \}/u, "文本行禁止被 flex 压成几像素");
+	assert.match(SOURCE, /\.cg-heading,\.cg-role,\.cg-model,\.cg-stats,\.cg-action \{ flex-shrink:0; \}/u, "文本行禁止被 flex 压成几像素");
 	assert.match(SOURCE, /\.cg-stats \{[^}]*flex-wrap:wrap/u, "计数在「数字+标签」之间换行");
 	assert.match(SOURCE, /\.cg-stat \{[^}]*white-space:nowrap/u, "单个计数不逐字拆行");
 	assert.match(SOURCE, /\.cg-node\[data-leader="true"\] \.cg-heading \{ flex-wrap:wrap; \}/u, "主卡名字先占满一行，徽标让到下一行");
@@ -458,9 +573,134 @@ test("compact floor holds 196/168 hard, scales below 560, and the leader text ne
 	f.resize(696);
 	assert.equal(canvasW(f), 696, "真实页里 698 容器去掉 1px 边框后就是 696");
 	assert.equal(scaleOf(f), 1);
-	assert.deepEqual([boxOf(f, 0).width, parseFloat(f.root.querySelectorAll(".cg-node")[0].style.height), boxOf(f, 1).width], [196, 146, 197], "696：主卡 196×146、成员 197");
+	assert.deepEqual([boxOf(f, 0).width, parseFloat(f.root.querySelectorAll(".cg-node")[0].style.height), boxOf(f, 1).width], [196, 146, 227], "696：主卡 196×146、成员 227");
 	f.resize(1200);
-	assert.deepEqual([canvasW(f), boxOf(f, 0).width, parseFloat(f.root.querySelectorAll(".cg-node")[0].style.height), boxOf(f, 1).width], [980, 236, 146, 278], "1200：980 / 236×146 / 278，与改造前一致");
+	assert.deepEqual([canvasW(f), boxOf(f, 0).width, parseFloat(f.root.querySelectorAll(".cg-node")[0].style.height), boxOf(f, 1).width], [980, 236, 146, 320], "1200：980 / 236×146 / 320");
 	assert.equal(scaleOf(f), 1, "1200 不缩放");
+	f.graph.destroy();
+});
+
+test("member and leader cards render model name and thinking level, stay hidden when absent, and refresh on update", () => {
+	const f = fixture();
+	const firstMemberCard = f.root.querySelectorAll(".cg-node")[1];
+	const firstModelRow = firstMemberCard.querySelectorAll(".cg-model")[0];
+	assert.equal(firstModelRow.hidden, true);
+	assert.equal(firstModelRow.title || "", "");
+
+	f.graph.update([
+		{ ...f.members[0], model: "anthropic/claude-sonnet-4-5", thinking: "high" },
+		{ ...f.members[1], model: "gpt-5.1", thinking: "medium" },
+		f.members[2],
+	]);
+	const m0Row = f.root.querySelectorAll(".cg-node")[1].querySelectorAll(".cg-model")[0];
+	const m0Name = f.root.querySelectorAll(".cg-node")[1].querySelectorAll(".cg-model-name")[0];
+	const m0Thinking = f.root.querySelectorAll(".cg-node")[1].querySelectorAll(".cg-model-thinking")[0];
+	assert.equal(m0Row.hidden, false);
+	assert.equal(m0Name.textContent, "claude-sonnet-4-5");
+	assert.equal(m0Thinking.textContent, "high");
+	assert.equal(m0Thinking.hidden, false);
+	assert.equal(m0Row.title, "anthropic/claude-sonnet-4-5 · high");
+
+	const m1Name = f.root.querySelectorAll(".cg-node")[2].querySelectorAll(".cg-model-name")[0];
+	const m1Thinking = f.root.querySelectorAll(".cg-node")[2].querySelectorAll(".cg-model-thinking")[0];
+	assert.equal(m1Name.textContent, "gpt-5.1");
+	assert.equal(m1Thinking.textContent, "medium");
+
+	f.graph.update([
+		{ ...f.members[0], model: "openai/o3-pro", thinking: "xhigh" },
+		f.members[1],
+		f.members[2],
+	]);
+	assert.equal(m0Name.textContent, "o3-pro");
+	assert.equal(m0Thinking.textContent, "xhigh");
+	assert.equal(m0Row.title, "openai/o3-pro · xhigh");
+
+	// 清空模型与思考后重新隐藏并清除 title
+	f.graph.update([f.members[0], f.members[1], f.members[2]]);
+	assert.equal(m0Row.hidden, true);
+	assert.equal(m0Row.title || "", "");
+
+	const leaderCard = f.root.querySelectorAll(".cg-node")[0];
+	const leaderModelRow = leaderCard.querySelectorAll(".cg-model")[0];
+	const leaderModelName = leaderCard.querySelectorAll(".cg-model-name")[0];
+	const leaderThinking = leaderCard.querySelectorAll(".cg-model-thinking")[0];
+	assert.equal(leaderModelRow.hidden, true);
+
+	f.graph.setLeaderState({ status: "RUNNING", tools: [], model: "anthropic/claude-opus-4-6", thinking: "max" });
+	assert.equal(leaderModelRow.hidden, false);
+	assert.equal(leaderModelName.textContent, "claude-opus-4-6");
+	assert.equal(leaderThinking.textContent, "max");
+	assert.equal(leaderModelRow.title, "anthropic/claude-opus-4-6 · max");
+
+	f.graph.setConnected(false);
+	assert.equal(leaderModelRow.hidden, true);
+	f.graph.setConnected(true);
+	assert.equal(leaderModelRow.hidden, false);
+	assert.equal(leaderModelName.textContent, "claude-opus-4-6");
+	f.graph.destroy();
+});
+
+test("member card keeps fixed height in regular and compact widths without clipping model row", () => {
+	const f = fixture();
+	f.graph.update([{ ...f.members[0], model: "anthropic/claude-sonnet-4-5", thinking: "high" }, f.members[1], f.members[2]]);
+	for (const width of [1200, 698, 480, 320]) {
+		f.resize(width);
+		const memberCard = f.root.querySelectorAll(".cg-node")[1];
+		assert.equal(parseFloat(memberCard.style.height), 104, `width ${width} keeps CARD_H=104 when nothing wraps`);
+		assert.ok(parseFloat(memberCard.style.width) >= 168, `width ${width} keeps memberW >= 168`);
+	}
+	f.graph.destroy();
+});
+
+/* 模型名固定单行：一行放不下用省略号收尾，卡高不再随名字长短变化，完整 model id 留在 title 上。
+ * 卡片仍按内容长高（窄宽度下名字换行等），后面的卡片与连线锚点跟着下移。 */
+test("long model names stay on one line with an ellipsis and the full id in the title", () => {
+	const f = fixture(), names = ["gemini-4-carbon【神秘】", "gemini-4-hydrogen【神秘】", "deepseek-flash【神秘】"];
+	const update = () => f.graph.update(names.map((model, index) => ({ ...f.members[index], model: `google/${model}`, thinking: index === 1 ? "xhigh" : "high" })));
+	const cards = () => f.root.querySelectorAll(".cg-node").slice(1);
+	const heights = () => cards().map((card) => parseFloat(card.style.height));
+	const tops = () => cards().map((card) => parseFloat(card.style.top));
+	/* 假 DOM 没有排版引擎：单行省略的规则直接锁在默认 CSS 上，卡片高度用 scrollHeight 模拟。 */
+	const rule = (selector: string) => new RegExp(`\\${selector} \\{([^}]*)\\}`, "u").exec(SOURCE)?.[1] ?? "";
+	const modelRule = rule(".cg-model"), nameRule = rule(".cg-model-name");
+	assert.match(modelRule, /flex-wrap:\s*nowrap/u, "模型行不再换行");
+	assert.match(modelRule, /white-space:\s*nowrap/u, "模型行锁成单行");
+	assert.match(nameRule, /white-space:\s*nowrap/u, "模型名锁成单行");
+	assert.match(nameRule, /text-overflow:\s*ellipsis/u, "放不下时用省略号收尾");
+	assert.match(nameRule, /overflow:\s*hidden/u, "省略号需要配合裁切");
+	assert.doesNotMatch(nameRule, /white-space:\s*normal/u, "模型名不再换行撑高卡片");
+	assert.doesNotMatch(nameRule, /overflow-wrap/u, "不再按任意字符断行");
+
+	update();
+	assert.deepEqual(cards().map((card) => card.querySelectorAll(".cg-model-name")[0].textContent), names, "卡面写的是去掉 provider 的短名");
+	assert.deepEqual(cards().map((card) => card.querySelectorAll(".cg-model")[0].title), names.map((name, index) => `google/${name} · ${index === 1 ? "xhigh" : "high"}`), "完整 model id 与思考档留在 title 上，hover 可见");
+	assert.deepEqual(heights(), [104, 104, 104], "长模型名不再撑高卡片");
+	assert.deepEqual(tops(), [58, 192, 326], "行距保持 CARD_H + 间距");
+
+	/* 卡片仍按真实内容长高：假 DOM 用 scrollHeight 给出量到的内容高。 */
+	(cards()[0] as any).scrollHeight = 156;
+	update();
+	assert.deepEqual(heights(), [158, 104, 104], "只有内容超出的那张卡长高");
+	assert.deepEqual(tops(), [58, 246, 380], "后面的卡片从上一张下沿 + 原有间距继续排");
+	assert.ok(tops()[1] >= tops()[0] + heights()[0] && tops()[2] >= tops()[1] + heights()[1], "相邻卡片不碰撞");
+	const ports = f.root.querySelectorAll(".cg-port").filter((part) => part.dataset.key === f.members[1].key);
+	assert.equal(Number(ports[1].getAttribute("cy")), 246 + 52, "连线锚点跟着卡片实际高度走到行中");
+
+	const leader = f.root.querySelectorAll(".cg-node")[0];
+	f.graph.setLeaderState({ status: "RUNNING", tools: [], model: "google/gemini-4-carbon【神秘】", thinking: "max" });
+	assert.equal(leader.querySelectorAll(".cg-model-name")[0].textContent, "gemini-4-carbon【神秘】", "主卡同样显示长模型名");
+	assert.equal(leader.querySelectorAll(".cg-model")[0].title, "google/gemini-4-carbon【神秘】 · max", "主卡 title 带完整 model id");
+	const leaderChildren = leader.children.map((child) => child.className);
+	assert.deepEqual(leaderChildren, ["cg-heading", "cg-role", "cg-action", "cg-stats", "cg-model"], "主卡按 标题→定位→动作（主行）→计数→底部模型页脚 顺序排列");
+	const memberChildren = cards()[0].children.map((child) => child.className);
+	assert.deepEqual(memberChildren, ["cg-heading", "cg-rail", "cg-action", "cg-model"], "成员卡按 标题（名字+角色标签+状态）→侧轨→动作→底部模型页脚 顺序排列");
+	const memberHeading = cards()[0].querySelectorAll(".cg-heading")[0];
+	assert.deepEqual(memberHeading.children.map((child) => child.className), ["cg-name", "cg-role-tag", "cg-badge"], "角色标签搬进标题行，排在名字之后、状态徽标之前");
+
+	/* 换回短模型名后回落，不在卡间留下高出来的空白。 */
+	(cards()[0] as any).scrollHeight = 0;
+	f.graph.update(f.members);
+	assert.deepEqual(heights(), [104, 104, 104], "内容变矮后回到 CARD_H");
+	assert.deepEqual(tops(), [58, 192, 326], "整列重新按 CARD_H + 间距排布");
 	f.graph.destroy();
 });

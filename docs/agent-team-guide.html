@@ -686,14 +686,14 @@ footer .end{font-family:var(--serif);font-size:15px;color:var(--ink-soft);margin
         <pre><code>[TEAM SCOPE]
 - coder — coder · 后端实现工程师 — owns: src/session
 - reviewer: reviewer
-联系与同伴消息不授予写入权，也不改变这张图。
+聊天板发言不授予写入权，也不改变这张图。
 [/TEAM SCOPE]</code></pre>
       </div>
 
       <p>每行一句话给全三样：<strong>谁是队友</strong>（id、kind、角色）、<strong>他能写到哪里</strong>（该成员全部任务 ownedPaths 的并集，没有任务就写 none）、以及最后单独一行的<strong>终裁者</strong>。名册按 id 排序，跳过自己与已停止的成员，超过 12 人只保留前 11 行并追加「…另有 N 位见 status」。图每轮重建，不进缓存，所以它总是当下的事实。</p>
 
       <div class="note note--cool">
-        想让成员守边界，靠的是这张图里的 ownedPaths 写准确，不是靠 instructions 里叮嘱十遍。反过来，末行那句「联系与同伴消息不授予写入权」也在同一张图里——<strong>能发消息不等于能写对方的文件</strong>。
+        想让成员守边界，靠的是这张图里的 ownedPaths 写准确，不是靠 instructions 里叮嘱十遍。反过来，末行那句「聊天板发言不授予写入权」也在同一张图里——<strong>能发消息不等于能写对方的文件</strong>。
       </div>
 
       <h3>ownedPaths 是声明，不是沙箱</h3>

@@ -6,6 +6,7 @@ import { WebDashboard, type DashboardLeaderState } from "./web-dashboard.ts";
 import {
 	STATE_ENTRY_TYPE,
 	TeamRuntime,
+	type DashboardOpenResult,
 	type MemberConfig,
 	type RuntimeContext,
 	type TeamState,
@@ -63,18 +64,53 @@ export function observeLeaderStatus(
 ): () => DashboardLeaderState {
 	let state: DashboardLeaderState = { status: "UNKNOWN", tools: [] };
 	const activeTools = new Map<string, string>();
-	const snapshot = (): DashboardLeaderState => ({ status: state.status, tools: [...state.tools] });
-	const update = (status: DashboardLeaderState["status"]) => {
-		state = { status, tools: status === "TOOL" ? [...new Set(activeTools.values())].slice(0, 3) : [] };
+	const formatModel = (model: { provider?: unknown; id?: unknown } | undefined): string | undefined => {
+		if (!model || typeof model.provider !== "string" || typeof model.id !== "string") return undefined;
+		const provider = model.provider.trim();
+		const id = model.id.trim();
+		return provider && id ? `${provider}/${id}` : undefined;
+	};
+	const formatThinking = (level: unknown): string | undefined => {
+		if (typeof level !== "string") return undefined;
+		const trimmed = level.trim();
+		return trimmed || undefined;
+	};
+	const snapshot = (): DashboardLeaderState => ({
+		status: state.status,
+		tools: [...state.tools],
+		...(state.model ? { model: state.model } : {}),
+		...(state.thinking ? { thinking: state.thinking } : {}),
+	});
+	const update = (
+		status: DashboardLeaderState["status"],
+		meta?: { model?: string; thinking?: string; resetMeta?: boolean },
+	) => {
+		const model = meta?.resetMeta ? undefined : meta && "model" in meta ? meta.model : state.model;
+		const thinking = meta?.resetMeta ? undefined : meta && "thinking" in meta ? meta.thinking : state.thinking;
+		state = {
+			status,
+			tools: status === "TOOL" ? [...new Set(activeTools.values())].slice(0, 3) : [],
+			...(model ? { model } : {}),
+			...(thinking ? { thinking } : {}),
+		};
 		publish(snapshot());
+	};
+	const syncFromContext = (
+		status: DashboardLeaderState["status"],
+		ctx?: { model?: { provider?: unknown; id?: unknown }; thinkingLevel?: unknown },
+	) => {
+		const meta: { model?: string; thinking?: string } = {};
+		if (ctx && "model" in ctx) meta.model = formatModel(ctx.model);
+		if (ctx && "thinkingLevel" in ctx) meta.thinking = formatThinking(ctx.thinkingLevel);
+		update(status, meta);
 	};
 	pi.on("session_start", (_event, ctx) => {
 		activeTools.clear();
-		update(ctx.isIdle() ? "IDLE" : "RUNNING");
+		syncFromContext(ctx.isIdle() ? "IDLE" : "RUNNING", ctx);
 	});
-	pi.on("agent_start", () => {
+	pi.on("agent_start", (_event, ctx) => {
 		activeTools.clear();
-		update("RUNNING");
+		syncFromContext("RUNNING", ctx);
 	});
 	pi.on("tool_execution_start", (event) => {
 		activeTools.set(event.toolCallId, event.toolName.slice(0, 64));
@@ -85,15 +121,65 @@ export function observeLeaderStatus(
 		update(activeTools.size ? "TOOL" : "RUNNING");
 	});
 	// agent_end 后仍可能压缩、重试或继续；真正停止以 agent_settled 为准。
-	pi.on("agent_settled", () => {
+	pi.on("agent_settled", (_event, ctx) => {
 		activeTools.clear();
-		update("IDLE");
+		syncFromContext("IDLE", ctx);
+	});
+	pi.on("model_select", (event, ctx) => {
+		const model = formatModel(event?.model ?? ctx?.model);
+		const thinking = ctx && "thinkingLevel" in ctx ? formatThinking(ctx.thinkingLevel) : state.thinking;
+		update(state.status, { model, thinking });
+	});
+	pi.on("thinking_level_select", (event, ctx) => {
+		const thinking = formatThinking(event?.level ?? ctx?.thinkingLevel);
+		const model = ctx && "model" in ctx ? formatModel(ctx.model) : state.model;
+		update(state.status, { model, thinking });
 	});
 	pi.on("session_shutdown", () => {
 		activeTools.clear();
-		update("UNKNOWN");
+		update("UNKNOWN", { resetMeta: true });
 	});
 	return snapshot;
+}
+
+/**
+ * Leader 会话的按需工具面：agent_team 以 deferred 注册，注册本身不会声明它；
+ * 新会话只激活内置 tool_search，由模型检索后声明，或用 /team activate 手动声明。
+ * 这两个名字同时出现在补全、命令与注册处，写成常量避免第二份拼写。
+ */
+export const AGENT_TEAM_TOOL_NAME = "agent_team";
+export const TOOL_SEARCH_TOOL_NAME = "tool_search";
+
+/**
+ * 只向当前会话追加工具名。Pi 会静默忽略未注册/隐藏的工具名，所以写完后重新读一次
+ * 真实 active 集合作为返回值；调用方据此判断请求的工具是否真的生效。
+ * 成员 child 在默认导出开头早退，永远不会执行到这里，也就不背 tool_search 的开销。
+ */
+export function activateTools(
+	pi: Pick<ExtensionAPI, "getActiveTools" | "setActiveTools">,
+	names: readonly string[],
+): string[] {
+	const active = pi.getActiveTools();
+	const missing = names.filter((name) => !active.includes(name));
+	if (missing.length === 0) return pi.getActiveTools();
+	pi.setActiveTools([...active, ...missing]);
+	return pi.getActiveTools();
+}
+
+/** `/tree` 有未收尾工作时的固定提示；测试与命令共用同一文案。 */
+export const BRANCH_SWITCH_BLOCKED =
+	"Branch switch blocked: the Agent Team still has running members or pending reports. Wait for them, or stop the team, before using /tree.";
+
+/** 有未收尾工作时明确阻止 /tree，避免跨分支复用 child、串结果或把迟到回报带进新分支。 */
+export function registerBranchSwitchGuard(
+	pi: Pick<ExtensionAPI, "on">,
+	runtime: Pick<TeamRuntime, "hasUnfinishedWork">,
+): void {
+	pi.on("session_before_tree", (_event, ctx) => {
+		if (!runtime.hasUnfinishedWork()) return;
+		ctx.ui.notify(BRANCH_SWITCH_BLOCKED, "warning");
+		return { cancel: true };
+	});
 }
 
 /**
@@ -120,14 +206,14 @@ export const PROMPT_SECTION_TABLE: readonly PromptSection[] = [
 		owner: "index.ts:AGENT_TEAM_DESCRIPTION",
 		lifecycle: "global",
 		cachePrefix: true,
-		consumer: "主 Pi 看到的 agent_team 工具描述",
+		consumer: "主 Pi 通过 tool_search 声明 agent_team 后看到的工具描述（deferred，注册时不注入）",
 	},
 	{
 		id: "tool-guidelines",
 		owner: "index.ts:AGENT_TEAM_GUIDELINES",
 		lifecycle: "global",
 		cachePrefix: true,
-		consumer: "主 Pi 的 promptGuidelines（操作指引）",
+		consumer: "主 Pi 的 promptGuidelines：按需加载后只给 skill 名与操作入口，不写安装绝对路径",
 	},
 	{
 		id: "member-identity",
@@ -141,7 +227,7 @@ export const PROMPT_SECTION_TABLE: readonly PromptSection[] = [
 		owner: "runtime.ts:preflightExecutionDispatch",
 		lifecycle: "dispatch",
 		cachePrefix: false,
-		consumer: "三条派发构造器：preflightExecutionDispatch / reviewDispatchTask / expertDispatchTask",
+		consumer: "四条派发构造器：preflightExecutionDispatch / reviewDispatchTask / expertDispatchTask / consultDispatchTask",
 	},
 	{
 		id: "report-envelope",
@@ -157,23 +243,259 @@ export const PROMPT_SECTION_TABLE: readonly PromptSection[] = [
  * UI 细节（面板、协作图、动画、浏览器关闭）不属于工具契约，不进提示词。
  */
 export const AGENT_TEAM_DESCRIPTION =
-	"Agent Team control plane. plan fixes the roster, Reviewer, task DAG, owned paths and acceptance; amendments need expectedRevision; validateOnly checks a draft. With auto off, the first plan, new members and authorization-widening amendments need USER_GATE; set-auto is persisted. Only the Leader advances run/parallel/review/expert/consult/cancel; the runtime never selects or dispatches on its own. steer reaches a running member; pause/resume act on exactly one target without replay; answer-request/resolve-request advance member questions. Members reach each other only through team_message; each message is delivered once (steer, one read-only answer turn when idle, else queued) and never becomes work, ownership or acceptance. Only the Reviewer decides verified or fix-required; experts are read-only, and consult is read-only by contract and state. Reports end with the dispatch's JSON envelope. Background dispatches return before results; status stays compact, wait returns full output, and deltas arrive later. close ends the team after human acceptance. Legacy team state is readable but cannot dispatch; members get local context only, never agent_team.";
+	"Plan and run agent teams. Amendments need expectedRevision; with set-auto off, new plans and wider authorization need USER_GATE. The runtime never selects or dispatches work. Any member may own tasks; kind limits neither tools nor task assignment. Leader verify gives a submitted task its verdict; reviewerId is optional. Close after human acceptance. Members share one channel via team_chat, never agent_team; the Leader posts with post and reads with read. Experts are read-only; consult blocks all but read-only tools. status is compact; wait returns full output.";
 
 /** 工具列表里的一行摘要，不与 description 重复同一句话。 */
 export const AGENT_TEAM_PROMPT_SNIPPET =
-	"Register a plan, then dispatch tasks, reviews, read-only experts or consult questions; inspect status, wait, steer, pause or resume, answer requests, and close a finished team.";
+	"Plan, dispatch and review work with a persistent agent team.";
 
 /**
- * 稳定段：操作指引。预算 ≤ 2600 字符（见 dispatch-prompt.test.ts）。
- * 每条只讲一件运行时强制的事；重复的「主 Pi 是唯一 Leader」只留在 Dispatch 一条里。
+ * 普通任务只见手册入口：技能随插件包安装并按名字发现，不再把本机绝对路径写进提示词，
+ * 否则换机器/换安装位置都会让稳定段漂移。
  */
 export const AGENT_TEAM_GUIDELINES: readonly string[] = [
-	"**Fields.** plan takes members/reviewerId/tasks/acceptance; run taskId; parallel taskIds; review reviewRoundId+taskIds; expert expertRoundId+expertId+taskIds+objective; consult member+objective plus an optional expertRoundId, never taskIds. expectedRevision belongs to amendments and validateOnly to plan. Amendments need the user's consent on scope first, use the current revision, and never remove tasks. Auto off gates the first plan, new members and authorization-widening edits; set-auto is persisted, so call it before plan only while it is off. consult is read-only by contract and state, not at the tool layer: the consulted member keeps its own write tools.",
-	"**Charter and roster.** Every member gets a five-part charter injected verbatim as their only persona, so a changed charter needs a replacement member. Plan the whole job up front: fixed roster, one Reviewer, a DAG with cwd-relative ownedPaths and per-task acceptance; reuse a member whose kind, charter and boundaries already fit before adding one. Write business text in the user's language and keep structural labels English.",
-	"**Dispatch.** The main Pi is the only Leader: dispatch one whole runnable batch per call and queue the rest. Parallelize only distinct members with verified dependencies and non-overlapping paths. Rerun fix-required work as the same task with the reviewer's fix prompt, and cancel dropped tasks that have not started. Dispatches carry only local task context; use compact status after persistence instead of polling, and wait only for a full result.",
-	"**Review.** Only submitted tasks are reviewed, and only the planned Reviewer decides verified or fix-required; execution reports never verify. Replies end with the exact single-line envelope from the dispatch; an invalid report, an interruption or a provider failure is a recovery state, never a verdict, and an accepted prompt is never replayed. Final verification is an evidence gate, not acceptance: present criteria, evidence and limits, then wait for the human decision.",
-	"**Messaging and model.** Members reach each other only through team_message: a steer reaches a running member, and an answer is injected once. Omitted model/thinking inherits for a new member and is preserved by amendments; explicit values must match the canonical catalogue exactly. Keep Pi native auto-compaction on, with no custom thresholds or handoff files.",
+	"**Agent Team.** When using agent_team, read the pi-agent-team skill; it carries the plan → run → review → close loop.",
 ];
+
+/** `/team` 的唯一子命令表：解析、补全与帮助文案都从这里生成。 */
+export const TEAM_SUBCOMMANDS = ["status", "open", "stop", "auto", "close", "doctor", "activate"] as const;
+export type TeamSubcommand = (typeof TEAM_SUBCOMMANDS)[number];
+
+const TEAM_SUBCOMMAND_HELP: Record<TeamSubcommand, string> = {
+	status: "Show team members and child session UUIDs (default)",
+	open: "Open or refocus the Dashboard without touching any run",
+	stop: "Soft-stop one member or the whole team",
+	auto: "Toggle the persisted automatic plan authorization",
+	close: "Close the team after human acceptance",
+	doctor: "Verify Pi RPC and child-session recovery without a model",
+	activate: "Declare agent_team in this session",
+};
+
+export interface TeamCommandCompletion {
+	value: string;
+	label: string;
+	description?: string;
+}
+
+/**
+ * 唯一解析入口：第一个词是已知子命令才当子命令，否则整串按 status 参数处理。
+ * 因此 `/team` 与旧 `/team-status default reviewer` 走同一条路径，不会出现两套解析。
+ */
+export function parseTeamCommand(args: string): { subcommand: TeamSubcommand; args: string[] } {
+	const words = args.trim().split(/\s+/).filter(Boolean);
+	const head = words[0];
+	if (head && (TEAM_SUBCOMMANDS as readonly string[]).includes(head)) {
+		return { subcommand: head as TeamSubcommand, args: words.slice(1) };
+	}
+	return { subcommand: "status", args: words };
+}
+
+/** 动态补全的数据源；由 registerTeamCommands 用 runtime.getState() 闭环，测试可注入 stub。 */
+export interface TeamCompletionSource {
+	teamIds(): string[];
+	memberIds(team: string): string[];
+}
+
+const NO_TEAMS: TeamCompletionSource = { teamIds: () => [], memberIds: () => [] };
+
+function subcommandCompletions(token: string): TeamCommandCompletion[] {
+	return TEAM_SUBCOMMANDS.filter((name) => name.startsWith(token)).map((name) => ({
+		value: `${name} `,
+		label: name,
+		description: TEAM_SUBCOMMAND_HELP[name],
+	}));
+}
+
+/**
+ * Tab 补全：第 1 参数补子命令；第 2/3 参数按实时团队名册动态补 teamId / memberId，
+ * auto 补 on/off。prefix 是整段参数文本，因此按空格分段定位当前正在输入的位置。
+ * 空名册不报错：第 2 参数回退为当前子命令本身。
+ */
+export function teamArgumentCompletions(
+	prefix: string,
+	source: TeamCompletionSource = NO_TEAMS,
+): TeamCommandCompletion[] | null {
+	const trimmed = prefix.trimStart();
+	const words = trimmed.trimEnd() === "" ? [] : trimmed.trimEnd().split(/\s+/);
+	const trailingSpace = /\s$/u.test(trimmed);
+
+	// 第 1 参数：子命令。空输入与未完成的单词都留在这一层。
+	if (words.length === 0) return subcommandCompletions("");
+	if (words.length === 1 && !trailingSpace) {
+		const items = subcommandCompletions(words[0]!);
+		return items.length > 0 ? items : null;
+	}
+
+	const head = words[0]!;
+	if (!(TEAM_SUBCOMMANDS as readonly string[]).includes(head)) return null;
+	const subcommand = head as TeamSubcommand;
+	// trailingSpace 表示上一个参数已输完，正在开新参数；否则正在补最后一个词。
+	const argumentIndex = trailingSpace ? words.length + 1 : words.length;
+	const token = trailingSpace ? "" : words[words.length - 1]!;
+
+	if (argumentIndex === 2) {
+		if (subcommand === "auto") {
+			const items = [
+				{ value: "auto on", label: "on", description: "Skip USER_GATE for new plans and widening amendments (persisted)" },
+				{ value: "auto off", label: "off", description: "Require USER_GATE for new plans and widening amendments (persisted)" },
+			].filter((item) => item.label.startsWith(token));
+			return items.length > 0 ? items : null;
+		}
+		if (!["status", "open", "stop", "close"].includes(subcommand)) return null;
+		const registered = source.teamIds();
+		if (registered.length === 0) {
+			const fallback = subcommandCompletions(subcommand);
+			return fallback.length > 0 ? fallback : null;
+		}
+		const teams = ["default", ...registered.filter((id) => id !== "default").sort()];
+		const needsMember = subcommand === "status" || subcommand === "stop";
+		const items = teams.filter((id) => id.startsWith(token)).map((id) => ({
+			value: `${subcommand} ${id}${needsMember ? " " : ""}`,
+			label: id,
+			description: registered.includes(id) ? `Team ${id}` : "Default team",
+		}));
+		return items.length > 0 ? items : null;
+	}
+
+	if (argumentIndex === 3) {
+		if (subcommand !== "status" && subcommand !== "stop") return null;
+		const team = words[1]!;
+		const members = [...source.memberIds(team)].sort();
+		const items = members.filter((id) => id.startsWith(token)).map((id) => ({
+			value: `${subcommand} ${team} ${id} `,
+			label: id,
+			description: `Member ${team}/${id}`,
+		}));
+		return items.length > 0 ? items : null;
+	}
+
+	return null;
+}
+
+/** 用 runtime 的实时 TeamState 构造补全回调；每次补全都重新读，名册变化立即生效。 */
+export function createTeamArgumentCompletions(
+	runtime: Pick<TeamRuntime, "getState">,
+): (prefix: string) => TeamCommandCompletion[] | null {
+	const source: TeamCompletionSource = {
+		teamIds: () => Object.keys(runtime.getState().teams),
+		memberIds: (team) => Object.keys(runtime.getState().teams[team]?.members ?? {}),
+	};
+	return (prefix) => teamArgumentCompletions(prefix, source);
+}
+
+/** 子命令实现只依赖这四项只读/受控能力；测试可用最小 stub 覆盖全部分支。 */
+export interface TeamCommandRuntime {
+	execute(params: ToolParams, ctx: RuntimeContext): Promise<{ content: Array<{ text?: string }> }>;
+	doctor(ctx: RuntimeContext): Promise<{ code: string; message: string }>;
+	openDashboard(team: string, ctx: RuntimeContext): Promise<DashboardOpenResult>;
+	/** 当前会话实际用于 USER_GATE 的自动授权值。 */
+	autoApproveEnabled(): boolean;
+}
+
+/** 旧 /team-status 与 /team-doctor 只做参数适配，子命令实现只有这一份。 */
+export async function runTeamSubcommand(
+	pi: ExtensionAPI,
+	runtime: TeamCommandRuntime,
+	subcommand: TeamSubcommand,
+	args: readonly string[],
+	ctx: ExtensionContext,
+): Promise<void> {
+	const [first, second] = args;
+	const team = first ?? "default";
+	try {
+		switch (subcommand) {
+			case "status": {
+				const result = await runtime.execute(
+					{ action: "status", team, member: second ? { id: second } : undefined },
+					runtimeContext(pi, ctx),
+				);
+				ctx.ui.notify(result.content[0]?.text ?? "No team state.", "info");
+				return;
+			}
+			case "open": {
+				const result = await runtime.openDashboard(team, runtimeContext(pi, ctx));
+				if (result.opened) {
+					const count = `${result.members} member${result.members === 1 ? "" : "s"}`;
+					ctx.ui.notify(`Dashboard ready for team ${team} (${count}).`, "info");
+				} else {
+					ctx.ui.notify(result.warning ?? "Dashboard unavailable.", "warning");
+				}
+				return;
+			}
+			case "stop": {
+				const result = await runtime.execute(
+					{ action: "stop", team, member: second ? { id: second } : undefined },
+					runtimeContext(pi, ctx),
+				);
+				ctx.ui.notify(result.content[0]?.text ?? "No active run to stop.", "info");
+				return;
+			}
+			case "auto": {
+				const choice = first?.toLowerCase();
+				if (!choice) {
+					// 查当前会话真实用于 USER_GATE 的值，不重读磁盘默认值。
+					const enabled = runtime.autoApproveEnabled();
+					ctx.ui.notify(`Automatic plan authorization is ${enabled ? "ON" : "OFF"}; use /team auto on|off.`, "info");
+					return;
+				}
+				if (choice !== "on" && choice !== "off") throw new Error("Usage: /team auto on|off");
+				const result = await runtime.execute({ action: "set-auto", auto: choice === "on" }, runtimeContext(pi, ctx));
+				ctx.ui.notify(result.content[0]?.text ?? `Automatic plan authorization ${choice.toUpperCase()}.`, "info");
+				return;
+			}
+			case "close": {
+				const result = await runtime.execute({ action: "close", team }, runtimeContext(pi, ctx));
+				ctx.ui.notify(result.content[0]?.text ?? `Team ${team} closed.`, "info");
+				return;
+			}
+			case "doctor": {
+				const report = await runtime.doctor(runtimeContext(pi, ctx));
+				ctx.ui.notify(`${report.code}: ${report.message}`, "info");
+				return;
+			}
+			case "activate": {
+				const active = activateTools(pi, [TOOL_SEARCH_TOOL_NAME, AGENT_TEAM_TOOL_NAME]);
+				if (!active.includes(AGENT_TEAM_TOOL_NAME)) {
+					ctx.ui.notify("agent_team is not available in this Pi build (the active tool set did not accept it).", "warning");
+				} else if (!active.includes(TOOL_SEARCH_TOOL_NAME)) {
+					ctx.ui.notify(
+						"agent_team is declared, but tool_search is unavailable in this Pi build; later sessions cannot discover it automatically.",
+						"warning",
+					);
+				} else {
+					ctx.ui.notify("agent_team and tool_search are declared in this session.", "info");
+				}
+				return;
+			}
+		}
+	} catch (error) {
+		ctx.ui.notify(errorText(error), "error");
+	}
+}
+
+function registerTeamCommands(pi: ExtensionAPI, runtime: TeamRuntime): void {
+	pi.registerCommand("team", {
+		description: "Agent Team: status | open | stop | auto | close | doctor | activate",
+		getArgumentCompletions: createTeamArgumentCompletions(runtime),
+		handler: async (args, ctx) => {
+			const parsed = parseTeamCommand(args);
+			await runTeamSubcommand(pi, runtime, parsed.subcommand, parsed.args, ctx);
+		},
+	});
+	// 向后兼容：两个旧命令只把参数形状喂给同一实现，不再各自维护一份逻辑。
+	pi.registerCommand("team-status", {
+		description: "Show persistent Agent Team members and child session UUIDs",
+		handler: async (args, ctx) => {
+			await runTeamSubcommand(pi, runtime, "status", args.trim().split(/\s+/).filter(Boolean), ctx);
+		},
+	});
+	pi.registerCommand("team-doctor", {
+		description: "Verify Pi RPC and exact child-session recovery without calling a model",
+		handler: async (_args, ctx) => {
+			await runTeamSubcommand(pi, runtime, "doctor", [], ctx);
+		},
+	});
+}
 
 export default function agentOrchestrator(pi: ExtensionAPI) {
 	// Code-level recursion guard: child team members do not register orchestration entry points.
@@ -217,14 +539,38 @@ export default function agentOrchestrator(pi: ExtensionAPI) {
 		return dashboard;
 	}, undefined, readAutoApproveDefault(), writeAutoApproveDefault);
 
+	// /tree 切换分支：状态必须跟着所选分支重建，否则 status 仍在读上一个分支。
+	// 同一会话里 Pi 可能已把该分支的旧 loadout 恢复成没有 tool_search，这里补检索入口；
+	// 新分支带有效 TeamState 且没有 agent_team 激活记录时，再补一次声明。
+	const restoreSelectedBranch = async (ctx: ExtensionContext) => {
+		const { stops } = runtime.restoreFromBranch(ctx.sessionManager.getBranch());
+		activateTools(pi, [TOOL_SEARCH_TOOL_NAME]);
+		if (runtime.hasPersistedTeams()) activateTools(pi, [AGENT_TEAM_TOOL_NAME]);
+		const reports = await stops;
+		const failed = reports.filter((report) => !report.ok);
+		if (failed.length > 0) {
+			ctx.ui.notify(
+				`Old branch clients failed to stop: ${failed
+					.map((report) => `${report.key.replace("\u0000", "/")} (${report.error ?? "unknown error"})`)
+					.join(", ")}. They are no longer reused.`,
+				"warning",
+			);
+		}
+	};
+
 	pi.on("session_start", async (_event, ctx) => {
 		const context = runtimeContext(pi, ctx);
-		runtime.restoreFromBranch(ctx.sessionManager.getBranch());
+		await restoreSelectedBranch(ctx);
 		try {
 			await runtime.featureCheck(context);
 		} catch {
 			// Status and doctor expose the structured failure; startup never spawns a child or calls a model.
 		}
+	});
+
+	registerBranchSwitchGuard(pi, runtime);
+	pi.on("session_tree", async (_event, ctx) => {
+		await restoreSelectedBranch(ctx);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
@@ -233,39 +579,19 @@ export default function agentOrchestrator(pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
-		name: "agent_team",
+		name: AGENT_TEAM_TOOL_NAME,
 		label: "Agent Team",
 		description: AGENT_TEAM_DESCRIPTION,
 		promptSnippet: AGENT_TEAM_PROMPT_SNIPPET,
 		promptGuidelines: [...AGENT_TEAM_GUIDELINES],
 		parameters: AgentTeamParams,
+		// 按需加载：注册不声明；由内置 tool_search 或 /team activate 加入 active tools。
+		exposure: "deferred",
 		executionMode: "sequential",
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			return runtime.execute(params as ToolParams, runtimeContext(pi, ctx), signal, onUpdate);
 		},
 	});
 
-	pi.registerCommand("team-status", {
-		description: "Show persistent Agent Team members and child session UUIDs",
-		handler: async (args, ctx) => {
-			const [team = "default", member] = args.trim().split(/\s+/, 2).filter(Boolean);
-			const result = await runtime.execute(
-				{ action: "status", team, member: member ? { id: member } : undefined },
-				runtimeContext(pi, ctx),
-			);
-			ctx.ui.notify(result.content[0]?.text ?? "No team state.", "info");
-		},
-	});
-
-	pi.registerCommand("team-doctor", {
-		description: "Verify Pi RPC and exact child-session recovery without calling a model",
-		handler: async (_args, ctx) => {
-			try {
-				const report = await runtime.doctor(runtimeContext(pi, ctx));
-				ctx.ui.notify(`${report.code}: ${report.message}`, "info");
-			} catch (error) {
-				ctx.ui.notify(errorText(error), "error");
-			}
-		},
-	});
+	registerTeamCommands(pi, runtime);
 }

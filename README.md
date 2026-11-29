@@ -22,7 +22,7 @@ agent_team({
       { id: "reviewer", kind: "reviewer", role: "Reviewer", instructions: "只读审查。", tools: ["read", "grep", "find", "ls"] },
       { id: "optimizer", kind: "optimizer", role: "Optimizer", instructions: "VERIFY 后只读提出候选。", tools: ["read", "grep", "find", "ls"] }
     ],
-    reviewerId: "reviewer",
+    reviewerId: "reviewer", // 可选：省略时没有 review 轮次，由 Leader 用 verify 直接终裁
     tasks: [{
       id: "implementation",
       memberId: "coder",
@@ -98,9 +98,9 @@ agent_team({ action: "cancel", taskIds: ["dropped"] })
 | dispatch-prompt | runtime.ts 的 `preflightExecutionDispatch` / `reviewDispatchTask` / `expertDispatchTask` | dispatch | 否 |
 | report-envelope | runtime.ts 的 `envelopeContract` | attempt | 否 |
 
-派发提示词的第一段是全队授权地图：runtime.ts:2156 的 `scopeMapSegment` 把成员、任务与 plan 交给 session-roster.ts:95 的 `scopeMapBlock`，一次回答三件事——谁是队友（除自己与 STOPPED 外的成员各一行 `id — kind · role`，kind 取自 plan.memberKinds，runtime.ts:2162）、各自能写到哪里（`owns:` 为该成员全部任务 ownedPaths 的并集）、谁终裁（`- reviewer:` 行取 plan.reviewerId，runtime.ts:2167）。块末固定一行「联系与同伴消息不授予写入权，也不改变这张图。」（session-roster.ts:39），把「能联系」与「能写」在同一个块里切开。地图每轮重发，没有缓存前缀资格；名册文本只在 `scopeMapBlock` 里生成，runtime 不留第二份（dispatch-prompt.test.ts:293），而 `stop`/`kill` 的人类可读清单仍是旧的 `formatRoster`（runtime.ts:4583、4628），两套数据源不合并。
+派发提示词的第一段是全队授权地图：runtime.ts 的 `scopeMapSegment` 把成员、任务与 plan 交给 session-roster.ts 的 `scopeMapBlock`，一次回答三件事——谁是队友（除自己与 STOPPED 外的成员各一行 `id — kind · role`，kind 取自 plan.memberKinds）、各自能写到哪里（`owns:` 为该成员全部任务 ownedPaths 的并集）、谁终裁（`- reviewer:` 行取 plan.reviewerId）。块末固定一行「聊天板发言不授予写入权，也不改变这张图。」（`session-roster.ts:SCOPE_NOTICE`），把「能联系」与「能写」在同一个块里切开。地图每轮重发，没有缓存前缀资格；名册文本只在 `scopeMapBlock` 里生成，runtime 不留第二份（`dispatch-prompt.test.ts`），而 `stop`/`kill` 的人类可读清单仍是旧的 `formatRoster`（`runtime.ts`），两套数据源不合并。
 
-consult 是「Leader 需要一个判断，但不需要一轮评审」的通道：向任意已规划、空闲成员提一个只读问题，复用 expert 的只读派发构造（runtime.ts:2392）与信封（runtime.ts:2416），所以轮次 id 字段仍叫 `expertRoundId`；不绑 taskIds、不改任何 ExecutionTask 状态（runtime.ts:2480），未给轮次 id 时生成 `consult-N`（runtime.ts:2515）。只读限定只到契约与状态层：consult is read-only by contract and state, not at the tool layer: the consulted member keeps its own write tools.（见 `index.ts:AGENT_TEAM_DESCRIPTION` 与操作手册）
+consult 是「Leader 需要一个判断，但不需要一轮评审」的通道：向任意已规划、空闲成员提一句话只读短问答。派发正文只有 harness 回合头（`[readonly-turn]` 加「本轮是只读的 Leader 咨询回合」）、一行 `Consult <id>: <objective>`、可选注入的聊天板未读帖与 Leader 答复块，最后一句要求先用只读工具查看、再用纯文本回答；不带授权地图、不带 tailPrompt、不带字段块，也不要报告信封（`runtime.ts:consultDispatchTask`）。回合在工具层就只读：`read/grep/find/ls/ffgrep/fffind/glob` 之外（含 `bash`/`edit`/`write`/`team_chat`）在 `tool_call` 处被拦掉（`member-chat.ts:isReadOnlyTurn`）。回答是纯文本，trim 后非空即完成轮次、不解析信封（`runtime.ts:applyPlannedReport`）；轮次 id 字段仍叫 `expertRoundId`，不绑 taskIds、不改任何 ExecutionTask 状态（`runtime.ts:preflightConsult`），未给轮次 id 时生成 `consult-N`。（见 `index.ts:AGENT_TEAM_DESCRIPTION` 与操作手册）
 
 ## 按需加载与 `/team` 指令
 
@@ -152,30 +152,31 @@ Expert：
 {"agent_team_report":{"type":"expert","expertRoundId":"opt-1","summary":"无低风险候选","evidence":[],"requests":[]}}
 ```
 
-字段、条数和长度有上限。`summary` 只写一句判定式结论（做了什么、结果数字），不复述正文；正文仍写给人看。缺失、损坏、越界、类型/ID 不匹配时进入 `REPORT_INVALID`；execution ownership 不释放，不自动重试。正文保留在 child Session，超过 50KB 才写 `members/<id>/output.md`。`evidence` 数组元素只写纯中文路径/行号描述，必须用 `path:line` 冒号格式（如 `src/a.ts:42`，正斜杠），禁止散文式「第 N 行」、反斜杠、代码片段与示例照抄；envelope 必须是最后一个非空行、裸单行 JSON，禁止代码围栏。
+字段、条数和长度有上限。常规完成的轮次信封上方不写正文，最后一个非空行就是那行 JSON 即算交活；只有 `BLOCKED`、做了 Leader 该知道的假设或需要人工操作时，才在信封上方写不超过 3 行短要点。`summary` 只写一句判定式结论（做了什么、结果数字），与那几行要点互不复述。缺失、损坏、越界、类型/ID 不匹配时进入 `REPORT_INVALID`；execution ownership 不释放，不自动重试。正文保留在 child Session，超过 50KB 才写 `members/<id>/output.md`。`evidence` 数组元素只写纯中文路径/行号描述，必须用 `path:line` 冒号格式（如 `src/a.ts:42`，正斜杠），禁止散文式「第 N 行」、反斜杠、代码片段与示例照抄；envelope 必须是最后一个非空行、裸单行 JSON，禁止代码围栏。
 
 Coder 只能令任务进入 `SUBMITTED/BLOCKED/REPORT_INVALID`。只有计划指定 Reviewer 的合法 ReviewRound 能写 `VERIFIED/FIX_REQUIRED`。`FIX_REQUIRED` 保存原 `fix_prompt`，下一次 `run(taskId)` 是同一 ExecutionTask 的新 attempt；不创建修复任务，不做 plan amendment。只有 `VERIFIED/CANCELED` 释放 ownership，`VERIFIED` 会使依赖节点转为 `READY`。
 
-## 成员互通
+## 团队聊天板
 
-两条线，不交叉：**成员 ↔ 成员、成员 → Leader 统一用 `team_message`；Leader → 成员用 `steer` / `consult` / `answer-request`**。报告信封只交 `requests`，不再写留言。互通只传递信息，永远不产生工作。
+一个团队一条 append-only 的共享频道（群聊）：成员与 Leader 写同一块板，`#seq` 单调，谁都能读。**成员用 `team_chat`（post/read/members）；Leader 用 `agent_team action="post"/"read"`，运行中成员的实时插话仍走 `steer`，一次性只读问答走 `consult`**。报告信封只交 `requests`，不再写留言。交流只传递信息，永远不产生工作。
 
-- **通道**：runtime 懒启动一个只监听 `127.0.0.1` 随机端口的小型入口（Node 标准库，不依赖 Dashboard、浏览器或 UI 模式），每个 child 单独签发临时令牌；令牌、端口只经环境变量注入，不写进 TeamState、提示词或工具结果。child 除下方「成员能力」放行的白名单外，只额外加载 `member-communication.ts` 这一个互通扩展，`--no-extensions` 继续隔离用户与项目扩展。
-- **路由**：接收者正在执行任务 → 用 Pi 公开 `steer` 在当前回合安全点注入；接收者 `APPROVED/IDLE` 且无人工暂停 → 启动一轮只读回答（复用同一 Session、模型与思考程度）；其余（`STARTING`/`INTERRUPTED`/`STOPPED`/`ERROR`、人工暂停、并发满额）→ 留在待投递队列，由接收者下一次显式派发注入。接口未接受则保持待投递并记录原因，不自动重放。
-- **一问一答**：一个新问题最多触发一次空闲自动回答；回答不再唤醒空闲提问者（只进其收件箱/下一次派发）。工作中的成员仍可继续追问。
-- **成员 → Leader 上行**：`team_message {action:"send", to:"leader"}`（`@leader` 与任意大小写都归一为 `leader`）。消息登记为一条 `OPEN` 的 `kind=question` 请求，来源绑定发送者当前运行目标（没有在跑的目标则直接拒绝，不凭空建请求），并与同伴消息共用同一 attempt 的 5 条上限。runtime 同时发一条看板连线（成员 → `@leader`/`question`/`DELIVERED`）和一条主会话通知：含 team/成员、`requestId`、过 `guardNote` 防伪的正文，并提示 Leader 可用 `steer` 实时回复运行中的成员、或用 `answer-request` 留存答复（随该成员下一次显式派发注入）。`leader` 是保留收件人，计划不允许成员取这个名字（大小写不敏感）。
-- **只读回答回合**：该回合由派发提示中的通信标记判定，只放行 `read/grep/find/ls/ffgrep/fffind/glob`；`bash`/`edit`/`write`/`team_message` 与任何未知工具都在 `tool_call` 处硬拦截（只靠提示词禁止写入不算通过）。该回合不产生任何报告信封，不写 `members/<id>/output.md`，不改任务状态、attempt、ownership 与审核结论，也不进入 `wait` 结果。
-- **上限**：单条 ≤ 1000 字符；同一 attempt 最多 5 条；每接收者未送达队列 ≤ 20、团队消息记录 ≤ 100；自动回答最多 3 个模型回合、总时限 120 秒，超限中断并记录，不追加回答、不自动重试；回答正文上限 2000 字符。
-- **失败与恢复**：回答失败记 `FAILED` + 原因，并向 Leader 发一条简短通知（只告警，不自动重试或调度）；`stop/kill` 与网页停止同样能停止通信回合，且不会伪造任务 `BLOCKED`。父会话恢复或分支切换会作废旧令牌且不自动唤醒成员，正在进行的回答回合按分支代际退役：不写新分支的成员状态与越界告警、不删同名控制记录、不落盘也不发通知；`shutdown` 关闭入口并释放端口。
-- **旧快照**：`TeamRecord.memberMessages` 里的历史报告留言（无 `fromPeer`、有 `fromType/fromId`）继续可读，仍按「接收者下一次显式派发注入一次」的语义投递，但已经没有新的写入路径（报告信封不再接受 `messages`）。
-- **可见性**：`status` 增加 `Comms:` 计数、正在回答的成员与失败摘要；完整消息体只在 `status full:true` 或成员自己的 `team_message action=inbox` 中出现。
+- **通道**：runtime 懒启动一个只监听 `127.0.0.1` 随机端口的小型入口（Node 标准库，不依赖 Dashboard、浏览器或 UI 模式），每个 child 单独签发临时令牌；令牌、端口只经环境变量注入，不写进 TeamState、提示词或工具结果。child 除下方「成员能力」放行的白名单外，只额外加载 `member-chat.ts` 这一个互通扩展，`--no-extensions` 继续隔离用户与项目扩展。
+- **发帖与提及**：正文里的 `@成员id` 是唯一的唤醒手段，`@leader` 恒有效，`@all` 只有 Leader 能用；成员名册以 plan 为准，未知 id 只当普通文本。发帖回执写明这条帖的 `#seq`、解析出的提及，以及每个被提及者各自的投递结果。
+- **唤醒路由**：接收者正在执行任务 → 用 Pi 公开 `steer` 把这条帖（引用块）注入当前回合；接收者 `APPROVED/IDLE`、无人为暂停且并发未满 → 起一轮聊天回合；其余（`STARTING`/`INTERRUPTED`/`STOPPED`/`ERROR`、人工暂停、并发满额）→ 保持未读，由它下一次显式派发按游标补读。接口未接受则不推进游标，也不自动重放。`kind:"answer"` 的帖是回合收尾答复，它再怎么 @ 人也不唤醒——一问一答不会互相点火。
+- **聊天回合**：全工具，不是只读；但它是交流，不是派发——不产出报告信封、不改任务状态/attempt/ownership、不写 `members/<id>/output.md`、不进 `wait` 结果。上限 6 个模型回合、300 秒；每轮最多 5 帖。本轮没发过帖时，最后一段回复自动作为 `kind:"answer"` 的一条帖入板；发过就不补。越界写盘按该成员自己任务的 ownedPaths 判定，只追加 `workspaceWarning`（并注明本轮注入过哪些帖），不拦、不回滚。
+- **读模型与游标**：`MemberState.channelCursor` 记每人读到哪一条。派发与聊天回合开始时注入游标之后的板尾（最多 12 条，逐条引用块），提示被接受后推进游标；`team_chat read` / `agent_team action="read"` 可显式补读，补读不改任何人的游标。游标不进 `configHash`。
+- **@leader**：登记一条 `OPEN` 的 `kind=question` 请求（来源绑定发送者当前操作），发一条看板连线，并给主会话推一条带 `requestId`、正文过 `guardNote` 的通知；Leader 可 `steer` 实时回、`post` 回板、或 `answer-request` 留存答复。`leader` 是保留名，计划不允许成员取这个名字（大小写不敏感）。
+- **上限**：单条正文 ≤ 2000 字符；团队保留最近 240 帖；`read` 默认 20 条、最多 40 条；单条注入引用 ≤ 4000 字符。
+- **失败与恢复**：聊天回合失败只发一条简短通知（不自动重试、不自动调度），帖子留在板上等对方按游标补读；`stop/kill` 与网页停止同样能停掉聊天回合，且不会伪造任务 `BLOCKED`。父会话恢复或分支切换会作废旧令牌且不自动唤醒成员，进行中的回合按分支代际退役：不写新分支的成员状态与越界告警、不删同名控制记录、不落盘也不发通知；`shutdown` 关闭入口并释放端口。
+- **旧快照**：`TeamRecord.memberMessages` 在恢复 v3 快照时逐条迁成 `kind:"answer"` 的帖（收件人转成提及，发给 `leader` 的不算提及），迁移后字段删除，不会二次灌入。
+- **可见性**：`status` 报聊天板计数与正在聊天的成员；完整帖文在网页「群聊」视图或 `agent_team action="read"` / `team_chat action="read"` 里看。看板只画类型与状态，正文不进协作图。
 
 ## 成员能力
 
 成员仍以 `--no-extensions` 启动，只放行显式 `-e` 路径：
 
 - **技能**：照常发现（不传 `--no-skills`），系统提示带 `<available_skills>`，成员可 `read` 技能文件并用其中命令。
-- **MCP**：追加 `-e builtin:mcp`，成员读取 `<agent-dir>/mcp.json` 的 server。只有 `coder` 角色会自动追加 `mcp__*`；只读角色（reviewer/debugger/product/optimizer）默认拿不到 MCP，除非在计划里显式写出具体的 `mcp__<server>__<tool>`。这样「只读」不会因为默认能力而被静默扩大。Pi < 0.99.0 不支持 `builtin:` 前缀时自动跳过该参数。
+- **MCP**：追加 `-e builtin:mcp`，成员读取 `<agent-dir>/mcp.json` 的 server。`kind` 不再限制能力：所有成员都追加 `mcp__*`，不按 coder 与只读角色区分（compat.ts:419）；显式 `tools` 白名单照旧生效，「只读」由派发要求与只读回合的工具拦截约束，不靠收窄默认能力实现。Pi < 0.99.0 不支持 `builtin:` 前缀时自动跳过该参数。
 - **本地插件**：扫描 `<agent-dir>/extensions/`，按 `<agent-dir>/member-capabilities.json` 的 `plugins.mode` 处理。`auto`（默认）加载全部发现项再减去 `exclude`；`list` 只加载 `include`（可写扩展名、绝对路径或 `npm:包名`）；`exclude` 在两种模式下都作为最终否决，比较时忽略大小写与首尾空格；`include` 中不存在的绝对路径会被跳过并写诊断，不会交给 `-e` 导致成员启动失败。新增或删除目录下的插件无需改代码。
 - **隔离**：npm 包形式的扩展、项目扩展与默认排除项（TUI 渲染类、`pi-agent-orchestrator`、`message-sound`、`artifacts`）默认不进成员；`list` 模式可显式 `include` `npm:包名`。实际例子：`npm:@ff-labs/pi-fff` 会把内置 `grep`/`find` 换成 `ffgrep`/`fffind`，此时 plan 里的成员 `tools` 必须写新名字，写 `grep`/`find` 会让成员没有搜索工具；`fff-multi-grep` 需环境变量 `PI_FFF_MULTIGREP=1`，默认不注册。
 - **失败**：配置文件缺失时静默回退默认；JSON 损坏、字段非法或目录不可读进 diagnostics 并回退默认，不阻塞成员启动。
@@ -206,7 +207,7 @@ Workspace 只维护：
 
 ## Session、Dashboard 与压缩
 
-既有行为保持：固定成员复用 Session UUID；后台 completion、`stop/kill`、`set-model`、idle client cleanup 可用。`set-model` 接受可选 `thinking`，但只允许成员空闲时调用；非 `set-auto` 会话里，由 Leader 发起的换模型会先要一次确认（网页上的切换本身是用户操作，不重复问）；`STARTING/RUNNING`（包括 Dashboard 请求）会明确拒绝并要求先 `stop`。空闲 live child 依次应用并核对 model/thinking，任一步失败都回滚且不改持久配置；无 live child 时先持久化，到下次 run 启动核对。每轮首个真实 assistant `message_end` 的 `provider/model` 还必须与目标完全匹配；缺失或不同会停止不可信 child，让任务进入可恢复失败路径，且不自动重放。Dashboard 仍绑定 loopback（随机端口 + 不可猜路径令牌 + 同源 POST）且不启动服务端调度。可写控制只有三类：两个选择器加一个应用按钮提交成员模型与思考程度（运行中禁用，需先停止）；每成员「停止／继续」；以及 `/control` 用来提交 `stop|resume`。停止是软中断（目标进入 `BLOCKED`，child 与 Session 保留）；继续只对「由网页手动停止且目标仍 `BLOCKED`」的同一任务/轮次开新 attempt，服务端按真实 RunTarget 二次校验，同一成员的请求串行化，绝不新建轮次、不重放提示、不跨成员误触发。成功停／续在落盘后向 Leader 发一条标注「用户手动操作：不要自动调度／重试／重复派发」的简短通知。进度事件（`thinking_start`、`tool_execution_start/end`、压缩与重试阶段，白名单字段，只含阶段名与工具名，**绝不含工具参数、部分结果与思考正文**）只用于无输出时的当前阶段占位；刷新或 SSE 重连由服务端镜像恢复。plan 注册在持久化成功后只在 UI 模式（TUI 或带 UI 的 RPC）以只读方式同步显示完整名册、不启动任何模型；validateOnly、被拒绝/校验失败与无 UI 模式不打开页面。实际派工才沿用原准备流程。**协作图为默认视图**：浅色原生分层图，左侧主 Agent、右侧按团队稳定排列的成员，图内滚动；`collaboration-graph.js` 经唯一固定白名单路径以 nonce 经典脚本加载，无图形框架依赖。顶部可切回「工作面板」。点击成员展开原详情（任务、完整回复、上下文、用量/费用、耗时、模型/思考程度、模型切换、停止/继续）；关闭或 Esc 收起并恢复全图，窄屏为覆盖式详情。输出面板只在换人、文本变化且没有进行中的选中时重建，事件密集时渲染合并到每帧一次（所以流式输出期间仍能选中复制）；完整回复按编辑式层级排版：标题分级并带暖橙短条、行内重点用暖橙荧光底、行内代码为等宽芯片、引用带主色竖条、代码块为下沉的浅色凹面并在右上角标注语言；标题与重点之外不加底色，主 Agent 仍是页面上唯一的实心深色面。节点显示真实状态和当前阶段；STOPPED 席位默认不画在图上（已终止、不可继续执行），图例右侧显示「已隐藏 N 位已停止成员」，成员计数仍按名册口径；重新派发进入 STARTING/RUNNING 后自动回到图上。成员卡左侧竖条按状态着色，主 Agent 是页面上唯一实心深色面并显示成员/进行中/排队三个计数；主 Agent 状态独立来自主会话，未知不冒充空闲。同伴正文一律按引用块注入（逐行 `> `、剥离控制字符并中和通信回合标记），对方原话只能作为被引用的信息出现，不会被当成本轮的指令；同伴只读回答另有通信阶段，不清空任务/输出，网页可停止回答但不创建可继续的工作目标。主 Agent 卡右缘按成员顺序均分锚点：每名成员各有自己的交点，并行成员因此是几条并排的弧线，而不是汇到一个点再散开。归属光带是同轴 4px 半透明带：三次贝塞尔替掉直角，两端按各自走向做遮罩渐隐（每端收 28%），线在卡边不会一刀截断，只表示归属、不带箭头。主 Agent 到各成员共用一条主干并按成员分车道（最多 5 条，活跃成员优先占互不相同的车道），成员处于启动/运行/工具/重试或只读回答时，该光带加亮，脉冲沿主 Agent → 成员方向涌动——涌动按固定空间周期（dasharray 42+198px）与统一时长驱动，相位由脚本写入的负 animation-delay 对齐到同一时钟，因此并行中的几名成员步调一致、主干上的亮带严格对齐，分岔后才各自散开；纯 CSS、不走逐帧循环，空闲时整图静止。派发/引导/回报/提问/回答/留言只显示类型与状态，不显示通信正文或 child 凭据；同伴之间按方向各占一条弧（提问与回答、两个方向不会合并成一条），同一对关系用按对固定的车道，关系线按状态着色、不画箭头（方向由脉冲本身表达，箭头元素保留只为承载状态色），标签是无框小字压在一道径向软晕上、按竖直带自动避让、不压住成员卡。一次投递仅在真实接受/投递/提交后叠三波更亮的脉冲，不证明模型已阅读或任务 VERIFIED；排队虚线与失败静态保留且不涌动，近期成功关系约 30 秒后淡出；图焦点只跟随已在详情面板中打开的成员，面板关闭时整图无焦点，运行状态不会抢占手选焦点，当前查看的成员被移出时直接关闭详情而不是跳到运行中的成员，聚焦只突出其收发关系。并行脉冲最多 8 条、通信展示缓存最多 200 条；隐藏、断连、工作面板或减少动画时停止并清理，不补播历史。刷新/SSE 重连恢复服务端有界镜像，未开工耗时显示「尚未开始」，未知上下文字段不伪造。
+既有行为保持：固定成员复用 Session UUID；后台 completion、`stop/kill`、`set-model`、idle client cleanup 可用。`set-model` 接受可选 `thinking`，但只允许成员空闲时调用；非 `set-auto` 会话里，由 Leader 发起的换模型会先要一次确认（网页上的切换本身是用户操作，不重复问）；`STARTING/RUNNING`（包括 Dashboard 请求）会明确拒绝并要求先 `stop`。空闲 live child 依次应用并核对 model/thinking，任一步失败都回滚且不改持久配置；无 live child 时先持久化，到下次 run 启动核对。每轮首个真实 assistant `message_end` 的 `provider/model` 还必须与目标完全匹配；缺失或不同会停止不可信 child，让任务进入可恢复失败路径，且不自动重放。Dashboard 仍绑定 loopback（随机端口 + 不可猜路径令牌 + 同源 POST）且不启动服务端调度。可写控制只有三类：两个选择器加一个应用按钮提交成员模型与思考程度（运行中禁用，需先停止）；每成员「停止／继续」；以及 `/control` 用来提交 `stop|resume`。停止是软中断（目标进入 `BLOCKED`，child 与 Session 保留）；继续只对「由网页手动停止且目标仍 `BLOCKED`」的同一任务/轮次开新 attempt，服务端按真实 RunTarget 二次校验，同一成员的请求串行化，绝不新建轮次、不重放提示、不跨成员误触发。成功停／续在落盘后向 Leader 发一条标注「用户手动操作：不要自动调度／重试／重复派发」的简短通知。进度事件（`thinking_start`、`tool_execution_start/end`、压缩与重试阶段，白名单字段，只含阶段名与工具名，**绝不含工具参数、部分结果与思考正文**）只用于无输出时的当前阶段占位；刷新或 SSE 重连由服务端镜像恢复。plan 注册在持久化成功后只在 UI 模式（TUI 或带 UI 的 RPC）以只读方式同步显示完整名册、不启动任何模型；validateOnly、被拒绝/校验失败与无 UI 模式不打开页面。实际派工才沿用原准备流程。**协作图为默认视图**：浅色原生分层图，左侧主 Agent、右侧按团队稳定排列的成员，图内滚动；`collaboration-graph.js` 经唯一固定白名单路径以 nonce 经典脚本加载，无图形框架依赖。顶部可在「协作图 / 工作面板 / 群聊」之间切换。点击成员展开原详情（任务、完整回复、上下文、用量/费用、耗时、模型/思考程度、模型切换、停止/继续）；关闭或 Esc 收起并恢复全图，窄屏为覆盖式详情。输出面板只在换人、文本变化且没有进行中的选中时重建，事件密集时渲染合并到每帧一次（所以流式输出期间仍能选中复制）；完整回复按编辑式层级排版：标题分级并带暖橙短条、行内重点用暖橙荧光底、行内代码为等宽芯片、引用带主色竖条、代码块为下沉的浅色凹面并在右上角标注语言；标题与重点之外不加底色，主 Agent 仍是页面上唯一的实心深色面。节点显示真实状态和当前阶段；STOPPED 席位默认不画在图上（已终止、不可继续执行），图例右侧显示「已隐藏 N 位已停止成员」，成员计数仍按名册口径；重新派发进入 STARTING/RUNNING 后自动回到图上。成员卡左侧竖条按状态着色，主 Agent 是页面上唯一实心深色面并显示成员/进行中/排队三个计数；主 Agent 状态独立来自主会话，未知不冒充空闲。聊天板正文一律按引用块注入（逐行 `> `、写入时过 `guardNote` 中和注记与回合标记），队友原话只能作为被引用的信息出现，不会被当成本轮的指令；聊天回合另有通信阶段，不清空任务/输出，网页可停止该回合但不创建可继续的工作目标。主 Agent 卡右缘按成员顺序均分锚点：每名成员各有自己的交点，并行成员因此是几条并排的弧线，而不是汇到一个点再散开。归属光带是同轴 4px 半透明带：三次贝塞尔替掉直角，两端按各自走向做遮罩渐隐（每端收 28%），线在卡边不会一刀截断，只表示归属、不带箭头。主 Agent 到各成员共用一条主干并按成员分车道（最多 5 条，活跃成员优先占互不相同的车道），成员处于启动/运行/工具/重试或只读回答时，该光带加亮，脉冲沿主 Agent → 成员方向涌动——涌动按固定空间周期（dasharray 42+198px）与统一时长驱动，相位由脚本写入的负 animation-delay 对齐到同一时钟，因此并行中的几名成员步调一致、主干上的亮带严格对齐，分岔后才各自散开；纯 CSS、不走逐帧循环，空闲时整图静止。派发/引导/回报/提问/回答/留言只显示类型与状态，不显示通信正文或 child 凭据；同伴之间按方向各占一条弧（提问与回答、两个方向不会合并成一条），同一对关系用按对固定的车道，关系线按状态着色、不画箭头（方向由脉冲本身表达，箭头元素保留只为承载状态色），标签是无框小字压在一道径向软晕上、按竖直带自动避让、不压住成员卡。一次投递仅在真实接受/投递/提交后叠三波更亮的脉冲，不证明模型已阅读或任务 VERIFIED；排队虚线与失败静态保留且不涌动，近期成功关系约 30 秒后淡出；图焦点只跟随已在详情面板中打开的成员，面板关闭时整图无焦点，运行状态不会抢占手选焦点，当前查看的成员被移出时直接关闭详情而不是跳到运行中的成员，聚焦只突出其收发关系。并行脉冲最多 8 条、通信展示缓存最多 200 条；隐藏、断连、工作面板或减少动画时停止并清理，不补播历史。刷新/SSE 重连恢复服务端有界镜像，未开工耗时显示「尚未开始」，未知上下文字段不伪造。
 
 成员启动时调用 `setAutoCompaction(true)` 启用 Pi 原生 auto-compaction。orchestrator 不设自定义阈值，不在 settled 后主动调用 compact，也不写压缩交接文件。原生压缩或成员会话失败表现为既有 `ERROR/INTERRUPTED` 状态，不自动重放；由 Leader依据 TeamState 和成员输出决定是否轮换接续。
 

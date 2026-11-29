@@ -3,6 +3,7 @@ import test from "node:test";
 import type { AuthorityTask } from "./member-reach.ts";
 import {
 	DEFAULT_SCOPE_CAP,
+	LEADER_REVIEWER,
 	SCOPE_CLOSE,
 	SCOPE_NOTICE,
 	SCOPE_OPEN,
@@ -162,4 +163,16 @@ test("scopeMapBlock always ends with the reviewer line and the no-write-authorit
 	assert.equal(block.split("- reviewer:").length - 1, 1);
 	assert.ok(SCOPE_NOTICE.includes("不授予写入权"));
 	assert.equal(block.split(SCOPE_NOTICE).length - 1, 1);
+});
+
+test("scopeMapBlock falls back to the Leader as final reviewer when reviewerId is missing or empty", () => {
+	assert.equal(LEADER_REVIEWER, "leader");
+	for (const reviewerId of [undefined, "", "   "] as const) {
+		const block = scopeMapBlock({ members: members({ id: "alpha" }), tasks: {}, selfId: "alpha", reviewerId });
+		const lines = block.split("\n").slice(1, -1);
+		assert.deepEqual(lines, ["- (no other members)", "- reviewer: leader", SCOPE_NOTICE], JSON.stringify(reviewerId));
+		// 围栏与声明结构不因缺省终裁者而改变。
+		assert.equal(block.split(SCOPE_OPEN).length - 1, 1);
+		assert.equal(block.split(SCOPE_CLOSE).length - 1, 1);
+	}
 });

@@ -60,10 +60,12 @@ class FakeClient implements RpcClientLike {
 }
 
 class FakeCompatibility extends PiCompatibilityAdapter {
+	createdChildren = 0;
 	override async featureCheck() {
 		return { ok: true, version: "test", code: "OK", message: "ok" };
 	}
 	override async createChildClient(options: { sessionId: string }): Promise<RpcClientLike> {
+		this.createdChildren++;
 		return new FakeClient(options.sessionId);
 	}
 	override async ensureCompatible(): Promise<void> {}
@@ -71,8 +73,10 @@ class FakeCompatibility extends PiCompatibilityAdapter {
 
 class FakeDashboard implements TeamDashboard {
 	shutdownCalls = 0;
+	prepares = 0;
 	closed: string[] = [];
 	async prepare(members: readonly DashboardMemberSpec[]): Promise<Map<string, never>> {
+		this.prepares++;
 		return new Map(members.map((member) => [`${member.team}\u0000${member.id}`, undefined as never]));
 	}
 	status(): any {
@@ -166,6 +170,30 @@ test("close 在有 RUNNING 成员时拒绝，不 terminate 任何会话", async 
 	state.teams.default!.members.coder!.status = "RUNNING";
 	await assert.rejects(() => runtime.execute({ action: "close" }, ctx), /RUNNING members \(coder\)/);
 	state.teams.default!.members.coder!.status = "APPROVED";
+});
+
+test("openDashboard 只读：只复用面板并同步名册，不启动 child、不改任务、不重发 prompt", async () => {
+	const dashboard = new FakeDashboard();
+	const compatibility = new FakeCompatibility();
+	const ctx = context({ dashboard });
+	const runtime = new TeamRuntime(compatibility as unknown as CompatibilityPort, () => NOW, undefined, () => dashboard);
+	await runtime.execute({ action: "set-auto", auto: true }, ctx);
+	await runtime.execute({ action: "plan", plan: PLAN }, ctx);
+
+	const preparesBefore = dashboard.prepares;
+	const stateBefore = runtime.getState();
+	const result = await runtime.openDashboard("default", ctx);
+
+	assert.equal(result.opened, true);
+	assert.equal(result.members, 2);
+	assert.equal(result.team, "default");
+	assert.equal(dashboard.prepares, preparesBefore + 1, "只复用既有 prepare 同步名册");
+	assert.equal(compatibility.createdChildren, 0, "不启动任何 child");
+	assert.equal(dashboard.shutdownCalls, 0, "不重启也不关闭面板");
+	assert.deepEqual(runtime.getState(), stateBefore, "不改任务/成员状态");
+	// 未知团队不伪造面板，也不落任何副作用。
+	await assert.rejects(() => runtime.openDashboard("missing", ctx), /register a plan/u);
+	assert.equal(dashboard.prepares, preparesBefore + 1);
 });
 
 test("close 保留 Dashboard：还有别的团队在跑", async () => {

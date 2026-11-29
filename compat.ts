@@ -4,11 +4,12 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import * as PiCore from "@earendil-works/pi-coding-agent";
 import {
-	PEER_MARKER_ENV,
-	PEER_TOKEN_ENV,
-	PEER_TOOL_NAME,
-	PEER_URL_ENV,
-} from "./peer-protocol.ts";
+	CHANNEL_MARKER_ENV,
+	CHANNEL_TOKEN_ENV,
+	CHANNEL_TOOL_NAME,
+	CHANNEL_URL_ENV,
+	READONLY_MARKER,
+} from "./channel-protocol.ts";
 import { loadMemberCapabilities, type CapabilityLoadOptions, type MemberCapabilities } from "./member-capabilities.ts";
 
 /**
@@ -85,14 +86,13 @@ export interface ClientOptions {
 }
 
 /**
- * 成员互通通道：父进程本机入口 + 该成员专属临时令牌 + 成员扩展的绝对路径。
- * 由 runtime 在启动 child 前签发；没有通道时成员照常工作，只是没有 team_message。
+ * 成员聊天板通道：父进程本机入口 + 该成员专属临时令牌 + 成员扩展的绝对路径。
+ * 由 runtime 在启动 child 前签发；没有通道时成员照常工作，只是不能用 team_chat。
  */
-export interface MemberPeerChannel {
+export interface MemberChannel {
 	url: string;
 	token: string;
 	extension: string;
-	marker: string;
 }
 
 export interface PersistentMemberOptions {
@@ -108,9 +108,9 @@ export interface PersistentMemberOptions {
 	tools: string[];
 	cwd: string;
 	trusted: boolean;
-	// 只有 coder 角色默认拿到 MCP；只读角色要显式列 mcp__* 才开，避免静默扩权。
+	// kind 不再限制 MCP：所有成员都追加 mcp__*（显式 tools 白名单仍照旧生效）。
 	allowMcpTools?: boolean;
-	peer?: MemberPeerChannel;
+	channel?: MemberChannel;
 }
 
 export interface MemberClientHandle {
@@ -409,10 +409,10 @@ export class PiCompatibilityAdapter {
 			// adopts the reported id (see ensureClient) so later runs resume that session.
 			const args = [...(restored ? ["--session-id", member.sessionId] : []), "--thinking", member.thinking];
 			const capabilities = await this.memberCapabilities();
-			// 显式工具白名单在启动时追加互通工具:不改持久化的角色书/工具配置(configHash 不变),
-			// 也不扩大成员原有授权(team_message 不是写工具)。
+			// 显式工具白名单在启动时追加聊天板工具:不改持久化的角色书/工具配置(configHash 不变),
+			// 也不扩大成员原有授权(team_chat 不是写工具)。
 			if (member.tools.length > 0) {
-				const tools = member.peer ? [...new Set([...member.tools, PEER_TOOL_NAME])] : [...member.tools];
+				const tools = member.channel ? [...new Set([...member.tools, CHANNEL_TOOL_NAME])] : [...member.tools];
 				// 传了 --tools 时 Pi 只声明匹配条目的 MCP 工具；不给 mcp__* 通配，direct
 				// 暴露的工具会留在注册表里但成员拿不到，MCP 等于白开。
 				const wantsMcp = tools.some((tool) => tool.startsWith("mcp__"));
@@ -428,19 +428,20 @@ export class PiCompatibilityAdapter {
 			// builtin:mcp 让成员读取 mcp.json 的全部 server，npm 包与危险扩展仍被隔离。
 			for (const extension of capabilities.extensions) args.push("--extension", extension);
 			if (capabilities.mcp) args.push("--extension", "builtin:mcp");
-			// 互通只加载这一个显式扩展：--no-extensions 仍然隔离用户与项目扩展，
+			// 聊天板只加载这一个显式扩展：--no-extensions 仍然隔离用户与项目扩展，
 			// 显式 -e 路径是 Pi 文档保证的例外。
-			if (member.peer) args.push("--extension", member.peer.extension);
+			if (member.channel) args.push("--extension", member.channel.extension);
 			const rawClient = this.factory({
 				cliPath,
 				cwd: member.cwd,
 				env: {
 					PI_AGENT_TEAM_MEMBER: "1",
-					...(member.peer
+					...(member.channel
 						? {
-								[PEER_URL_ENV]: member.peer.url,
-								[PEER_TOKEN_ENV]: member.peer.token,
-								[PEER_MARKER_ENV]: member.peer.marker,
+								[CHANNEL_URL_ENV]: member.channel.url,
+								[CHANNEL_TOKEN_ENV]: member.channel.token,
+								// 只读回合标记只由 consult 的回合头使用；这里给出默认值，member-chat 以提示首行为准。
+								[CHANNEL_MARKER_ENV]: READONLY_MARKER,
 							}
 						: {}),
 				},

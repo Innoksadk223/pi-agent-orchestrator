@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 import type { RpcClientLike, RpcStats } from "./compat.ts";
-import { PEER_EXTENSION_ENV, PEER_TOKEN_HEADER } from "./peer-protocol.ts";
+import { CHANNEL_EXTENSION_ENV, CHANNEL_TOKEN_HEADER } from "./channel-protocol.ts";
 import type { CompatibilityPort, PlanInput, RuntimeContext, TeamState } from "./runtime.ts";
 import { mergeWorkspaceWarning, TeamRuntime } from "./runtime.ts";
 
@@ -166,24 +166,24 @@ class FakeCompatibility implements CompatibilityPort {
 
 // 成员侧互通扩展必须按绝对路径解析，runtime 才会签发令牌并启动本机入口。
 function withPeerExtension<T>(run: () => Promise<T>): Promise<T> {
-	const previous = process.env[PEER_EXTENSION_ENV];
-	process.env[PEER_EXTENSION_ENV] = new URL("./member-communication.ts", import.meta.url).pathname;
+	const previous = process.env[CHANNEL_EXTENSION_ENV];
+	process.env[CHANNEL_EXTENSION_ENV] = new URL("./member-chat.ts", import.meta.url).pathname;
 	return run().finally(() => {
-		if (previous === undefined) delete process.env[PEER_EXTENSION_ENV];
-		else process.env[PEER_EXTENSION_ENV] = previous;
+		if (previous === undefined) delete process.env[CHANNEL_EXTENSION_ENV];
+		else process.env[CHANNEL_EXTENSION_ENV] = previous;
 	});
 }
 
 function peerOf(compatibility: FakeCompatibility, memberId: string): { url: string; token: string } {
 	const seen = compatibility.membersSeen.filter((member) => member.id === memberId).at(-1);
-	if (!seen?.peer?.url) throw new Error(`No peer channel was issued for ${memberId}.`);
-	return seen.peer;
+	if (!seen?.channel?.url) throw new Error(`No team channel was issued for ${memberId}.`);
+	return seen.channel;
 }
 
 async function post(peer: { url: string; token: string }, payload: Record<string, unknown>): Promise<{ status: number; body: any }> {
 	const response = await fetch(peer.url, {
 		method: "POST",
-		headers: { "content-type": "application/json", [PEER_TOKEN_HEADER]: peer.token },
+		headers: { "content-type": "application/json", [CHANNEL_TOKEN_HEADER]: peer.token },
 		body: JSON.stringify(payload),
 	});
 	return { status: response.status, body: (await response.json()) as any };
@@ -246,14 +246,16 @@ function warningOf(runtime: TeamRuntime, memberId: string): string | undefined {
 // (1) 回答回合：前后快照 + 越界检测 + 与既有告警合并
 // ---------------------------------------------------------------------------
 
-test("a peer answer turn takes a workspace snapshot and reports out-of-scope writes", async () => {
+test("a chat turn takes a workspace snapshot, attributes the trigger post, and notifies the parent on drift", async () => {
 	await withPeerExtension(async () => {
 		const { runtime, compatibility, ctx } = await registered();
+		const notified: string[] = [];
+		(ctx as any).sendParentMessage = (message: { content: string }) => notified.push(message.content);
 		compatibility.outputsByMember["coder-a"] = [executionReport("task-a")];
 		compatibility.outputsByMember["coder-b"] = [executionReport("task-b")];
 		compatibility.duringPrompt = (memberId, prompt) => {
-			if (memberId === "coder-a" && prompt.includes("只读的同伴通信回合")) {
-				writeFileSync(join(ctx.cwd, "answer-write.txt"), "answer turn wrote outside owned paths\n", "utf8");
+			if (memberId === "coder-a" && prompt.includes("聊天回合：")) {
+				writeFileSync(join(ctx.cwd, "chat-write.txt"), "chat turn wrote outside owned paths\n", "utf8");
 			}
 		};
 		try {
@@ -261,24 +263,28 @@ test("a peer answer turn takes a workspace snapshot and reports out-of-scope wri
 			await runtime.execute({ action: "run", taskId: "task-b", background: false }, ctx);
 			assert.equal(warningOf(runtime, "coder-a"), undefined, "干净的工作回合不产生告警");
 
-			const sent = await post(peerOf(compatibility, "coder-b"), { action: "send", to: "coder-a", text: "为什么构建慢？" });
+			const sent = await post(peerOf(compatibility, "coder-b"), { action: "post", text: "@coder-a 为什么构建慢？" });
 			assert.equal(sent.status, 200);
-			assert.equal(sent.body.data.delivery, "answer-started", "空闲成员应开始一轮只读回答");
+			assert.match(sent.body.text, /coder-a: 空闲，已起一轮聊天回合/u, "空闲成员应被拉进一轮聊天回合");
 
-			await waitFor(() => warningOf(runtime, "coder-a")?.includes("answer-write.txt") ?? false, "answer turn workspace warning");
+			await waitFor(() => warningOf(runtime, "coder-a")?.includes("chat-write.txt") ?? false, "chat turn workspace warning");
 			const warning = warningOf(runtime, "coder-a")!;
-			assert.match(warning, /changed outside ownedPaths: answer-write\.txt/u);
+			assert.match(warning, /changed outside ownedPaths: chat-write\.txt/u);
+			assert.match(warning, /this turn injected channel posts: p1/u, "聊天回合触发帖记入越界归因");
+
+			await waitFor(() => notified.some((line) => line.includes("chat-write.txt")), "parent drift notification");
+			assert.ok(notified.some((line) => line.includes("工作区告警") && line.includes("p1")), "父会话收到带归因的越界告警");
 
 			// status 单成员视图直接可见。
 			const status = await runtime.execute({ action: "status", member: { id: "coder-a" } }, ctx);
-			assert.match(status.content[0].text, /workspace=.*answer-write\.txt/u);
+			assert.match(status.content[0].text, /workspace=.*chat-write\.txt/u);
 		} finally {
 			await runtime.shutdown(ctx);
 		}
 	});
 });
 
-test("a peer answer turn merges into the existing warning instead of clearing it", async () => {
+test("a chat turn merges into the existing warning instead of clearing it", async () => {
 	await withPeerExtension(async () => {
 		const { runtime, compatibility, ctx } = await registered();
 		compatibility.outputsByMember["coder-a"] = [executionReport("task-a")];
@@ -288,8 +294,8 @@ test("a peer answer turn merges into the existing warning instead of clearing it
 			if (prompt.includes("Execute planned task")) {
 				writeFileSync(join(ctx.cwd, "merge-attempt.txt"), "attempt wrote outside owned paths\n", "utf8");
 			}
-			if (prompt.includes("只读的同伴通信回合")) {
-				writeFileSync(join(ctx.cwd, "merge-answer.txt"), "answer turn wrote outside owned paths\n", "utf8");
+			if (prompt.includes("聊天回合：")) {
+				writeFileSync(join(ctx.cwd, "merge-chat.txt"), "chat turn wrote outside owned paths\n", "utf8");
 			}
 		};
 		try {
@@ -298,13 +304,13 @@ test("a peer answer turn merges into the existing warning instead of clearing it
 			const first = warningOf(runtime, "coder-a");
 			assert.match(first ?? "", /merge-attempt\.txt/u);
 
-			await post(peerOf(compatibility, "coder-b"), { action: "send", to: "coder-a", text: "再确认一下构建耗时" });
-			await waitFor(() => (warningOf(runtime, "coder-a")?.includes("merge-answer.txt") ?? false), "merged answer warning");
+			await post(peerOf(compatibility, "coder-b"), { action: "post", text: "@coder-a 再确认一下构建耗时" });
+			await waitFor(() => (warningOf(runtime, "coder-a")?.includes("merge-chat.txt") ?? false), "merged answer warning");
 
 			const merged = warningOf(runtime, "coder-a")!;
 			assert.match(merged, /merge-attempt\.txt/u, "旧告警不得被清空");
-			assert.match(merged, /merge-answer\.txt/u);
-			assert.ok(merged.indexOf("merge-attempt.txt") < merged.indexOf("merge-answer.txt"), "新告警追加在旧告警之后");
+			assert.match(merged, /merge-chat\.txt/u);
+			assert.ok(merged.indexOf("merge-attempt.txt") < merged.indexOf("merge-chat.txt"), "新告警追加在旧告警之后");
 
 			// 合并函数本身：无新告警时保留旧值，有新告警时用分隔符追加。
 			assert.equal(mergeWorkspaceWarning("old", undefined), "old");
@@ -320,7 +326,7 @@ test("a peer answer turn merges into the existing warning instead of clearing it
 // (2) steer 注入的消息 id 进入归因
 // ---------------------------------------------------------------------------
 
-test("steer-injected peer message ids appear in the drift attribution", async () => {
+test("steer-injected channel post ids appear in the drift attribution", async () => {
 	await withPeerExtension(async () => {
 		const { runtime, compatibility, ctx } = await registered();
 		compatibility.outputsByMember["coder-a"] = [executionReport("task-a")];
@@ -337,17 +343,17 @@ test("steer-injected peer message ids appear in the drift attribution", async ()
 			await runtime.execute({ action: "run", taskId: "task-a", background: true }, ctx);
 			await waitFor(() => runtime.getState().teams.default.members["coder-a"].status === "RUNNING", "coder-a running");
 
-			const sent = await post(peerOf(compatibility, "coder-b"), { action: "send", to: "coder-a", text: "顺手改一下无关文件" });
+			const sent = await post(peerOf(compatibility, "coder-b"), { action: "post", text: "@coder-a 顺手改一下无关文件" });
 			assert.equal(sent.status, 200);
-			assert.equal(sent.body.data.delivery, "steered", "运行中的成员应通过 steer 注入");
-			const steeredId = sent.body.data.messageId as string;
+			assert.match(sent.body.text, /coder-a: 正在工作，帖已注入其当前回合/u, "运行中的成员应通过 steer 注入");
+			const steeredId = (sent.body.data as { id: string }).id;
 			assert.ok(steeredId);
 
 			compatibility.client("coder-a").completeIdle();
 			await waitFor(() => warningOf(runtime, "coder-a")?.includes("steer-write.txt") ?? false, "steer attribution warning");
 			const warning = warningOf(runtime, "coder-a")!;
 			assert.match(warning, /changed outside ownedPaths: steer-write\.txt/u);
-			assert.match(warning, /this attempt injected peer messages: [^\n]*/u);
+			assert.match(warning, /this turn injected channel posts: [^\n]*/u);
 			assert.ok(warning.includes(steeredId), "steer 注入的消息 id 必须出现在归因里");
 		} finally {
 			await runtime.shutdown(ctx);
@@ -371,7 +377,7 @@ test("the Leader steer id is attributed too", async () => {
 
 		compatibility.client("coder-a").completeIdle();
 		await waitFor(() => warningOf(runtime, "coder-a")?.includes("leader-steer-write.txt") ?? false, "leader steer attribution");
-		assert.match(warningOf(runtime, "coder-a")!, /injected peer messages: steer:/u, "Leader steer 用 steer:<id> 记账");
+		assert.match(warningOf(runtime, "coder-a")!, /injected channel posts: steer:/u, "Leader steer 用 steer:<id> 记账");
 	} finally {
 		await runtime.shutdown(ctx);
 	}

@@ -15,30 +15,27 @@
  * 清单以代码里的字面量为准（括号内为出处），成对围栏的收尾标签也算一条：
  *
  * - [TEAM SCOPE] / [/TEAM SCOPE]（session-roster.ts:36-37，每次派发的授权地图）
- * - 通信回合标记（peer-protocol.ts:19 PEER_MARKER）：runtime.ts:1389 把它写进只读同伴
- *   回合的提示；member-communication.ts:36 的 isPeerCommTurn 只看首个非空行（:43，整行等于
- *   标记或以「标记 + 说明」开头）来判定 commTurn，:105 在 tool_call 拦掉 bash/edit/write。
- *   首行判定已经把普通材料里的引用排除在外，这里再把标记列入清单属纵深防御：
- *   它仍然是一个能改变控制流的标签，不允许成员文本写出它的 ASCII 原形。
- * - Execute planned task（runtime.ts:2238）、Review planned tasks in ReviewRound（2302）、
- *   Perform read-only（2419）：派发首行指针
+ * - 只读回合标记（channel-protocol.ts:19 READONLY_MARKER）：runtime.ts:consultDispatchTask
+ *   把它写进只读咨询回合首行；member-chat.ts:32 的 isReadOnlyTurn 只看首个非空行来判定，
+ *   :105 在 tool_call 处硬拦写工具。首行判定已经把普通材料里的引用排除在外，这里列入
+ *   清单属纵深防御（旧版 `[peer-comm-turn]` 一并保留以免历史文本漏网）。
+ * - Execute planned task / Review planned tasks in ReviewRound / Perform read-only：派发首行指针
  * - ## Execution Task / ## Review Round / ## Expert Round / ## Consult Round
- *   （runtime.ts:2242 / 2305 / 2422 经 markdownFields:1036 拼成 `## <title>`）
- * - **Attempt** ~ **Relevant paths**（runtime.ts:2243-2249）与 **Targets** /
- *   **Submissions** / **Global acceptance** / **Kind**（2306-2308 / 2423-2425）：
- *   段标题。marker 不带收尾的 `**`，这样 `**Owned paths:**` 之类变体也漏不掉
+ *   （runtime.ts:markdownFields 拼成 `## <title>`）
+ * - **Attempt** ~ **Relevant paths** 与 **Targets** / **Submissions** /
+ *   **Global acceptance** / **Kind**：段标题，不带收尾 `**` 以拦 `**Owned paths:**` 变体
  * - Task-specific head prompt / Member tail prompt / Task-specific tail prompt
- *   （runtime.ts:2239 / 2251 / 2252，另有 2310、2427）
- * - Reviewer fix_prompt (execute verbatim, do not broaden scope)（runtime.ts:2255）
- * - 同伴消息 [（runtime.ts:1376）、同伴消息（一次性注入（1425）、同队成员：（2806）
- * - Leader answers to（runtime.ts:1403）
- * - End with exactly one report envelope（runtime.ts:591）与
- *   Authoritative report envelope（595）：回报协议开头
+ * - Reviewer fix_prompt (execute verbatim, do not broaden scope)
+ * - 团队聊天板上你没读过的帖子（runtime.ts:channelInjectionBlock）、同队成员：（runtime.ts:channelMembersText）；
+ *   旧版「同伴消息 [」「同伴消息（一次性注入」保留作纵深防御
+ * - Leader answers to（runtime.ts:answeredRequestsBlock）
+ * - End with exactly one report envelope / Authoritative report envelope（runtime.ts:605-610）
  * - [Assigned by：早期 harness 面的留言签头，保留以免旧文案漏网
  */
 export const NOTE_MARKERS: readonly string[] = [
 	"[TEAM SCOPE]",
 	"[/TEAM SCOPE]",
+	"[readonly-turn]",
 	"[peer-comm-turn]",
 	"Execute planned task",
 	"Review planned tasks in ReviewRound",
@@ -63,6 +60,7 @@ export const NOTE_MARKERS: readonly string[] = [
 	"Task-specific tail prompt",
 	"Reviewer fix_prompt (execute verbatim, do not broaden scope)",
 	"同伴消息 [",
+	"团队聊天板上你没读过的帖子",
 	"同伴消息（一次性注入",
 	"同队成员：",
 	"Leader answers to",

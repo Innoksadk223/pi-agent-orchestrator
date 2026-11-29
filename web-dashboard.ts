@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { MAX_CHANNEL_POSTS, type ChannelPost } from "./team-channel.ts";
 
 export const MAX_DASHBOARD_EVENT_BYTES = 8 * 1024;
 export const VIEWER_READY_TIMEOUT_MS = 15_000;
@@ -24,6 +25,8 @@ export interface DashboardMemberSpec {
 	// 停/续控件能力快照：运行时提供时页面据此禁用按钮并解释原因；
 	// 服务器在真正执行受控操作时仍会二次校验（页面仅提前解释，不构成授权）。
 	control?: DashboardMemberControl;
+	// 工作区越界只读告警（ownedPaths 之外新增的改动）；空字符串表示无告警。
+	workspaceWarning?: string;
 	// 只读名册初始化状态（运行时真实成员状态）。仅用于首次建立/恢复视图，
 	// 已有视图不会被覆盖；STOPPED 席位据此保持停止且句柄关闭，直到显式派发。
 	state?: DashboardMemberInitialState;
@@ -65,6 +68,8 @@ export type DashboardMemberControlSwitch = (
 	action: DashboardControlRequest,
 ) => Promise<{ ok: true; text?: string } | { ok: false; error: string }>;
 
+type UsageTotalsKey = "input" | "output" | "cacheRead" | "cacheWrite" | "cost" | "turns";
+
 export interface DashboardUsage {
 	input: number;
 	output: number;
@@ -76,6 +81,9 @@ export interface DashboardUsage {
 	contextWindow?: number;
 	contextTokens?: number | null;
 	contextPercent?: number | null;
+	// 最后一轮 live 增量的提示用量快照（input/cacheRead/cacheWrite 是“最近一次提示”的
+	// 数字，不是累计）。只有带 live 的用量事件才会覆盖它，收尾补差不碰它。
+	lastPrompt?: { input: number; cacheRead: number; cacheWrite: number };
 }
 
 export type DashboardEvent =
@@ -91,7 +99,9 @@ export type DashboardEvent =
 	// 绝不携带工具参数、工具结果或思考正文。
 	| { type: "progress"; label: string; detail: string }
 	| { type: "error"; message: string }
-	| { type: "usage"; usage: DashboardUsage }
+	// live:true 是回合内逐条推送的 assistant 用量增量（turns 固定为 1）；
+	// 没有 live 的是回合收尾补差，两者相加正好等于本轮 usageDelta。
+	| { type: "usage"; live?: boolean; usage: DashboardUsage }
 	// 瞬时派发展示事件：仅在 prompt 被明确接受后由运行时发送一次，只带该轮去重标识。
 	// 它不进入服务端镜像快照，不写入任务持久协议，也不改变任何成员状态。
 	| { type: "dispatch_started"; dispatchId: string };
@@ -139,11 +149,23 @@ export interface DashboardCommunicationPhase {
 	detail: string;
 }
 
+/**
+ * 聊天板帖子的网页镜像：与 team-channel 的 ChannelPost 同形（seq/id/from/text/mentions/at/kind/turn?/usage?）。
+ * 用别名而不是重抄一遍字段：任何一侧增删字段，服务端与页面拿到的永远只有一条定义。
+ * 正文在 publishChannel 里过 sanitizeDashboardText 并按页面预算截断；用量与轮次原样透传。
+ */
+export type DashboardChannelPost = ChannelPost;
+
 export interface TeamDashboard {
 	// 这三个可选能力不依赖活动句柄，亦不重新激活 STOPPED 成员。
 	publishCommunication?(message: DashboardCommunication): void;
 	syncCommunications?(team: string, messages: DashboardCommunication[], liveIds?: readonly string[]): void;
 	setCommunicationPhase?(team: string, id: string, phase: DashboardCommunicationPhase): void;
+	// 团队共享聊天板（群聊视图）：按 seq 覆盖推送，超出保留窗口的旧帖用 removedSeqs 收回。
+	publishChannel?(posts: readonly ChannelPost[]): void;
+	// 按成员推送一条展示事件（回合内 live 用量用它）；没有活动句柄时静默丢弃，
+	// 不重建视图、不激活 STOPPED 成员。
+	writeMemberEvent?(team: string, id: string, event: DashboardEvent): void;
 	prepare(
 		members: readonly DashboardMemberSpec[],
 		options?: DashboardPrepareOptions,
@@ -188,6 +210,10 @@ export interface DashboardMemberState {
 
 const MAX_ASSISTANT_CHARS = 100_000;
 const MAX_ACTIVITIES = 120;
+/** 单条帖子正文的页面预算：与单条展示事件同量级；上游已按 2000 字收口，这里只兜底。 */
+const MAX_CHANNEL_POST_BYTES = MAX_DASHBOARD_EVENT_BYTES;
+/** 一条帖子最多携带的提及数：够覆盖一次群发，又不让 mentions 自己变成正文。 */
+const MAX_CHANNEL_MENTIONS = 16;
 
 interface ReadySignal {
 	promise: Promise<void>;
@@ -205,6 +231,7 @@ interface WireMember {
 	thinking: string;
 	sessionId: string;
 	control?: DashboardMemberControl;
+	workspaceWarning?: string;
 	state: DashboardMemberState;
 	communication?: DashboardCommunicationPhase;
 }
@@ -215,6 +242,8 @@ type WireEvent = DashboardEvent;
 export interface DashboardLeaderState {
 	status: "UNKNOWN" | "RUNNING" | "TOOL" | "IDLE";
 	tools: string[];
+	model?: string;
+	thinking?: string;
 }
 
 export interface WebDashboardOptions {
@@ -306,7 +335,7 @@ export function dashboardEventsFromRpc(event: any): DashboardEvent[] {
 	return [];
 }
 
-function applyMirror(state: DashboardMemberState, event: DashboardEvent): void {
+export function applyMirror(state: DashboardMemberState, event: DashboardEvent): void {
 	switch (event.type) {
 		case "task":
 			state.task = event.task;
@@ -346,14 +375,28 @@ function applyMirror(state: DashboardMemberState, event: DashboardEvent): void {
 			// display-only transient event: the mirror must not record it, otherwise a
 			// reconnect bootstrap would replay an old boss gesture.
 			break;
-		case "usage":
+		case "usage": {
+			const previous = state.usage;
+			const add = (key: UsageTotalsKey) => previous[key] + (Number(event.usage[key]) || 0);
+			// lastPrompt 是“最近一次模型调用”的快照：只有 live 增量覆盖它，收尾补差不动它。
 			state.usage = {
-				input: state.usage.input + (Number(event.usage.input) || 0),
-				output: state.usage.output + (Number(event.usage.output) || 0),
-				cacheRead: state.usage.cacheRead + (Number(event.usage.cacheRead) || 0),
-				cacheWrite: state.usage.cacheWrite + (Number(event.usage.cacheWrite) || 0),
-				cost: state.usage.cost + (Number(event.usage.cost) || 0),
-				turns: state.usage.turns + (Number(event.usage.turns) || 0),
+				// 先铺开上一份：lastPrompt 与上下文快照在等待本帧自己的更新。
+				...previous,
+				input: add("input"),
+				output: add("output"),
+				cacheRead: add("cacheRead"),
+				cacheWrite: add("cacheWrite"),
+				cost: add("cost"),
+				turns: add("turns"),
+				...(event.live === true
+					? {
+							lastPrompt: {
+								input: Number(event.usage.input) || 0,
+								cacheRead: Number(event.usage.cacheRead) || 0,
+								cacheWrite: Number(event.usage.cacheWrite) || 0,
+							},
+						}
+					: {}),
 			};
 			// context snapshot replaces wholesale when present (contextWindow is always
 			// provided by pi once known; tokens/percent may be null right after compaction)
@@ -363,6 +406,7 @@ function applyMirror(state: DashboardMemberState, event: DashboardEvent): void {
 				state.usage.contextPercent = event.usage.contextPercent ?? null;
 			}
 			break;
+		}
 	}
 }
 
@@ -386,6 +430,7 @@ function wireMember(view: MemberView, lookup?: (team: string, id: string) => Das
 					target: control.target ? sanitizeDashboardText(control.target, 256) : undefined,
 				}
 			: undefined,
+		workspaceWarning: spec.workspaceWarning ? sanitizeDashboardText(spec.workspaceWarning, 1024) : "",
 		communication: view.communication ? { ...view.communication } : undefined,
 		state: {
 			task: sanitizeDashboardText(view.state.task, 4096),
@@ -405,7 +450,7 @@ function wireMember(view: MemberView, lookup?: (team: string, id: string) => Das
 	};
 }
 
-function wireEvent(event: DashboardEvent): WireEvent {
+export function wireEvent(event: DashboardEvent): WireEvent {
 	switch (event.type) {
 		case "dispatch_started":
 			return { type: "dispatch_started", dispatchId: sanitizeDashboardText(event.dispatchId, MAX_DISPATCH_ID_CHARS) };
@@ -430,6 +475,7 @@ function wireEvent(event: DashboardEvent): WireEvent {
 		case "usage":
 			return {
 				type: "usage",
+				...(event.live === true ? { live: true } : {}),
 				usage: {
 					input: Number(event.usage.input) || 0,
 					output: Number(event.usage.output) || 0,
@@ -440,6 +486,15 @@ function wireEvent(event: DashboardEvent): WireEvent {
 					contextWindow: event.usage.contextWindow,
 					contextTokens: event.usage.contextTokens ?? null,
 					contextPercent: event.usage.contextPercent ?? null,
+					...(event.usage.lastPrompt
+						? {
+								lastPrompt: {
+									input: Number(event.usage.lastPrompt.input) || 0,
+									cacheRead: Number(event.usage.lastPrompt.cacheRead) || 0,
+									cacheWrite: Number(event.usage.lastPrompt.cacheWrite) || 0,
+								},
+							}
+						: {}),
 				},
 			};
 	}
@@ -512,6 +567,8 @@ export class WebDashboard implements TeamDashboard {
 	private readonly members = new Map<string, MemberView>();
 	private leaderState: DashboardLeaderState = { status: "UNKNOWN", tools: [] };
 	private readonly communications = new Map<string, DashboardCommunication>();
+	// 聊天板按 seq 存：增量可能只带中间几条，下发快照前统一排序。
+	private readonly channel = new Map<number, DashboardChannelPost>();
 	private models: DashboardModelRef[] = [];
 	private htmlTemplate?: string;
 	private server?: Server;
@@ -652,7 +709,11 @@ export class WebDashboard implements TeamDashboard {
 		const tools = status === "TOOL" && Array.isArray(state?.tools)
 			? [...new Set(state.tools.filter((name) => typeof name === "string")
 				.map((name) => sanitizeDashboardText(name, 64)))].slice(0, 3) : [];
-		const next = { status, tools };
+		const model = typeof state?.model === "string" && state.model.trim()
+			? sanitizeDashboardText(state.model.trim(), 512) : undefined;
+		const thinking = typeof state?.thinking === "string" && state.thinking.trim()
+			? sanitizeDashboardText(state.thinking.trim(), 64) : undefined;
+		const next: DashboardLeaderState = { status, tools, ...(model ? { model } : {}), ...(thinking ? { thinking } : {}) };
 		if (JSON.stringify(next) === JSON.stringify(this.leaderState)) return;
 		this.leaderState = next;
 		this.send({ kind: "leader_state", state: this.leaderState });
@@ -714,14 +775,96 @@ export class WebDashboard implements TeamDashboard {
 		return removed;
 	}
 
+	/**
+	 * 把聊天板帖子推给页面：同一 seq 只留一条，更新的那份覆盖旧的。
+	 * 正文过净化与截断，用量与轮次直接透传——那是聊天板自己的计数，页面不做二次统计。
+	 * 没变化就不发帧；没有观看者时镜像照样留存，重连的 bootstrap 会带上完整快照。
+	 */
+	publishChannel(posts: readonly ChannelPost[]): void {
+		const changed: DashboardChannelPost[] = [];
+		for (const post of posts) {
+			const wired = this.wireChannelPost(post);
+			if (!wired) continue;
+			const previous = this.channel.get(wired.seq);
+			if (previous && JSON.stringify(previous) === JSON.stringify(wired)) continue;
+			this.channel.set(wired.seq, wired);
+			changed.push(wired);
+		}
+		const removedSeqs = this.trimChannel();
+		if (changed.length === 0 && removedSeqs.length === 0) return;
+		this.send({ kind: "channel", posts: changed, ...(removedSeqs.length > 0 ? { removedSeqs } : {}) });
+	}
+
+	/** seq 是页面去重与排序的唯一键：没有正整数 seq 的帖子进不了镜像。 */
+	private wireChannelPost(post: ChannelPost): DashboardChannelPost | undefined {
+		const seq = Number(post?.seq);
+		if (!Number.isInteger(seq) || seq <= 0) return undefined;
+		const from = sanitizeDashboardText(post.from, 128);
+		const text = sanitizeDashboardText(post.text, MAX_CHANNEL_POST_BYTES);
+		// 空帖 / 只有空白的帖不进镜像：页面上会渲染成一条没有内容的空行。
+		if (!from || !text.trim()) return undefined;
+		return {
+			seq,
+			id: sanitizeDashboardText(post.id, 256) || `p${seq}`,
+			from,
+			text,
+			mentions: [...new Set((Array.isArray(post.mentions) ? post.mentions : [])
+				.map((mention) => sanitizeDashboardText(mention, 128))
+				.filter((mention) => mention !== ""))].slice(0, MAX_CHANNEL_MENTIONS),
+			at: sanitizeDashboardText(post.at, 64) || new Date(this.now()).toISOString(),
+			kind: post.kind === "answer" ? "answer" : "post",
+			...(post.turn ? { turn: sanitizeDashboardText(post.turn, 256) } : {}),
+			...(post.usage ? {
+				usage: {
+					input: Number(post.usage.input) || 0,
+					output: Number(post.usage.output) || 0,
+					cacheRead: Number(post.usage.cacheRead) || 0,
+					cacheWrite: Number(post.usage.cacheWrite) || 0,
+					cost: Number(post.usage.cost) || 0,
+					turns: Number(post.usage.turns) || 0,
+				},
+			} : {}),
+		};
+	}
+
+	/** 页面按 seq 正序渲染：快照统一排序，不依赖到达顺序。 */
+	private channelSnapshot(): DashboardChannelPost[] {
+		return [...this.channel.values()].sort((left, right) => left.seq - right.seq);
+	}
+
+	private trimChannel(): number[] {
+		if (this.channel.size <= MAX_CHANNEL_POSTS) return [];
+		const removed: number[] = [];
+		for (const seq of [...this.channel.keys()].sort((left, right) => left - right)) {
+			if (this.channel.size <= MAX_CHANNEL_POSTS) break;
+			this.channel.delete(seq);
+			removed.push(seq);
+		}
+		return removed;
+	}
+
+	/**
+	 * 按成员推送一条展示事件：只写已存在的视图，不重建句柄、不重新激活成员。
+	 * 用于回合内的 live 用量增量（此时没有派发句柄可用）。
+	 */
+	writeMemberEvent(team: string, id: string, event: DashboardEvent): void {
+		const view = this.members.get(memberKey(team, id));
+		if (!view) return;
+		try {
+			view.handle.write(event);
+		} catch {
+			/* display-only: a display failure must never break the round */
+		}
+	}
+
 	setCommunicationPhase(team: string, id: string, phase: DashboardCommunicationPhase): void {
 		const view = this.members.get(memberKey(team, id));
 		if (!view || (view.closed && phase.active)) return;
 		// 独立通信阶段，不调用 task/assistant/progress 的工作镜像写入路径。
-		const labels = ["准备回答同伴", "回答同伴", "思考中", "执行工具", "工具完成", "工具失败", "压缩上下文", "重试中", "回答已结束"];
+		const labels = ["准备聊天回合", "聊天回合中", "聊天回合已结束", "回答同伴", "思考中", "执行工具", "工具完成", "工具失败", "压缩上下文", "重试中"];
 		view.communication = {
 			active: phase.active === true, status: sanitizeDashboardText(phase.status, 64),
-			label: labels.includes(phase.label) ? phase.label : "回答同伴", detail: sanitizeDashboardText(phase.detail, 128),
+			label: labels.includes(phase.label) ? phase.label : "聊天回合中", detail: sanitizeDashboardText(phase.detail, 128),
 		};
 		if (!phase.active && !view.closed) view.state.status = view.communication.status;
 		this.send({ kind: "communication_phase", memberKey: view.key, phase: view.communication });
@@ -1003,7 +1146,7 @@ export class WebDashboard implements TeamDashboard {
 		response.setHeader("X-Accel-Buffering", "no");
 		response.flushHeaders();
 		this.viewerResponse = response;
-		this.send({ kind: "bootstrap", members: [...this.members.values()].map((view) => this.wireView(view)), models: this.models, leaderState: this.leaderState, communications: [...this.communications.values()] });
+		this.send({ kind: "bootstrap", members: [...this.members.values()].map((view) => this.wireView(view)), models: this.models, leaderState: this.leaderState, communications: [...this.communications.values()], channel: this.channelSnapshot() });
 		response.on("close", () => {
 			if (this.closingRuntime || this.viewerResponse !== response) return;
 			this.viewerResponse = undefined;
@@ -1208,6 +1351,7 @@ export class WebDashboard implements TeamDashboard {
 		this.closingRuntime = true;
 		this.controlChains.clear();
 		this.communications.clear();
+		this.channel.clear();
 		if (notify) this.send({ kind: "shutdown", reason: sanitizeDashboardText(reason, 256) });
 		this.readySignal?.reject(new DashboardUnavailableError(`DASHBOARD_UNAVAILABLE: ${reason}`));
 		if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);

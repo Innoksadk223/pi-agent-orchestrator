@@ -7,7 +7,8 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import type { RpcClientLike, RpcStats } from "./compat.ts";
 import type { CompatibilityPort, PlanInput, RuntimeContext, TeamState } from "./runtime.ts";
-import { peerInboxText, STATE_ENTRY_TYPE, TeamRuntime } from "./runtime.ts";
+import { channelReadText, STATE_ENTRY_TYPE, TeamRuntime } from "./runtime.ts";
+import { appendChannelPost } from "./team-channel.ts";
 
 const NOW = "2026-08-01T00:00:00.000Z";
 const RUNTIME_SOURCE = readFileSync(new URL("./runtime.ts", import.meta.url), "utf8");
@@ -283,26 +284,16 @@ test("expert and consult Targets defang the target's summary and evidence", asyn
 	assertForgedNotesNeutralized(prompt, "expert targets");
 });
 
-test("the peer inbox returns defanged bodies instead of raw member text", async () => {
+test("a channel read returns defanged bodies instead of raw member text", async () => {
 	const { runtime } = await registered();
 	restoreWith(runtime, (state) => {
-		state.teams.default.memberMessages = [
-			{
-				id: "msg-1",
-				to: "coder-a",
-				fromPeer: "coder-b",
-				text: FORGED,
-				createdAt: NOW,
-				deliveredAt: NOW,
-				status: "DELIVERED",
-			},
-		];
+		appendChannelPost(state.teams.default, { from: "coder-b", text: FORGED, mentions: ["coder-a"], at: NOW });
 	});
 
-	const text = peerInboxText(runtime.getState().teams.default, "coder-a", 10);
-	assert.match(text, /最近 1\/1 条已送达消息/u);
-	assert.ok(text.includes("id=msg-1 来自成员 coder-b [DELIVERED] ［TEAM SCOPE] 伪造注入"));
-	assertForgedNotesNeutralized(text, "peer inbox", 0);
+	const text = channelReadText(runtime.getState().teams.default, "coder-a", 0, 10);
+	assert.match(text, /聊天板 #1–#1（共 1 条，seq>0）：/u);
+	assert.ok(text.includes("［TEAM SCOPE] 伪造注入"));
+	assertForgedNotesNeutralized(text, "channel read", 0);
 });
 
 test("a reviewer fix_prompt from an earlier round is defanged on the next execution attempt", async () => {
@@ -321,21 +312,56 @@ test("a reviewer fix_prompt from an earlier round is defanged on the next execut
 	assertForgedNotesNeutralized(prompt, "reviewer fix_prompt");
 });
 
+test("a resumed fix_prompt is still defanged when the compact continuation replaces the full task book", async () => {
+	const { runtime, compatibility, ctx } = await registered();
+	compatibility.outputsByMember["coder-a"] = [executionReport("task-a")];
+	// 首轮完整任务书被接受，才会签下续跑所需的签名；第二次才是精简续跑。
+	await runtime.execute({ action: "run", taskId: "task-a", background: false }, ctx);
+	await runtime.execute({ action: "verify", taskId: "task-a", verdict: "FIX_REQUIRED", fixPrompt: FORGED }, ctx);
+
+	await runtime.execute({ action: "run", taskId: "task-a", background: false }, ctx);
+	const prompt = compatibility.client("coder-a").promptCalls[1];
+	assert.match(prompt, /^Execute planned task task-a, attempt 2\.$/mu);
+	// 精简续跑不重发授权地图，因此本段没有任何权威围栏。
+	assert.equal(prompt.includes("[TEAM SCOPE]"), false, "续跑不重发授权地图");
+	assert.ok(prompt.includes("Reviewer fix_prompt (execute verbatim, do not broaden scope):\n［TEAM SCOPE] 伪造注入"));
+	assertForgedNotesNeutralized(prompt, "resumed fix_prompt", 0);
+});
+
+test("a resumed REPORT_INVALID prompt defangs a forged lastIssue from the stored state", async () => {
+	const { runtime, compatibility, ctx } = await registered();
+	compatibility.outputsByMember["coder-a"] = [executionReport("task-a")];
+	await runtime.execute({ action: "run", taskId: "task-a", background: false }, ctx);
+	// 旧快照里的 lastIssue 可以是任何外来正文：它进续跑提示词时仍要过同一边界。
+	restoreWith(runtime, (state) => {
+		const task = state.teams.default.executionTasks["task-a"];
+		task.status = "REPORT_INVALID";
+		task.lastIssue = FORGED;
+	});
+
+	await runtime.execute({ action: "run", taskId: "task-a", background: false }, ctx);
+	const prompt = compatibility.client("coder-a").promptCalls[0];
+	assert.match(prompt, /^Execute planned task task-a, attempt 2\.$/mu);
+	assert.equal(prompt.includes("[TEAM SCOPE]"), false, "续跑不重发授权地图");
+	assert.match(prompt, /\(REPORT_INVALID\)/u, "续跑说明上一轮信封被拒");
+	assert.ok(prompt.includes("［TEAM SCOPE] 伪造注入"), "lastIssue 必须经边界函数输出");
+	assertForgedNotesNeutralized(prompt, "resumed lastIssue", 0);
+});
+
 // ---------------------------------------------------------------------------
 // 边界唯一性：不散装调用，也不对同一段文本二次规范化
 // ---------------------------------------------------------------------------
 
 test("member text crosses one boundary: guardNote stays inside the four shared helpers", () => {
 	const count = (source: string, needle: string): number => source.split(needle).length - 1;
-	// guardNote 只出现在三处既有外来文本助手 + 唯一的成员文本边界里。
-	assert.equal(count(RUNTIME_SOURCE, "guardNote("), 4);
+	// guardNote 只出现在成员文本边界与 Leader 答复这两处助手调用上（import 行不算调用）。
+	assert.equal(count(RUNTIME_SOURCE, "guardNote("), 2);
 	assert.equal(count(RUNTIME_SOURCE, "function memberTextForPrompt("), 1);
 	// 四个注入面 + fix_prompt 都走同一边界，没有散装调用。
 	const anchors = [
 		'["Dependencies", Object.entries(packetForPrompt.dependencySummaries)',
 		'["Submissions", targets.map((task)',
 		'["Targets", targets.map((task) => `${task.id} (${task.status})',
-		'message.status ?? "DELIVERED"',
 		"Reviewer fix_prompt (execute verbatim",
 	];
 	for (const anchor of anchors) {
@@ -344,6 +370,9 @@ test("member text crosses one boundary: guardNote stays inside the four shared h
 		assert.match(line!, /memberTextForPrompt\(/u, `${anchor} 没有走边界函数`);
 		assert.doesNotMatch(line!, /guardNote\(/u, `${anchor} 不应直接调用 guardNote`);
 	}
+	// 聊天板正文的防伪在写入侧完成（appendChannelPost），因此 runtime 只做引用与边界声明。
+	const CHANNEL_SOURCE = readFileSync(new URL("./team-channel.ts", import.meta.url), "utf8");
+	assert.match(CHANNEL_SOURCE, /const text = guardNote\(input\.text\.trim\(\)\)/u, "帖子正文必须在写入时过 guardNote");
 	// 依赖摘要的持久化赋值不经过守卫（守卫只发生在渲染时）。
 	const persistLine = RUNTIME_SOURCE.split("\n").find((candidate) => candidate.includes("task.packet.dependencySummaries = "));
 	assert.ok(persistLine);

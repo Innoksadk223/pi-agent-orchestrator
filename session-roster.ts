@@ -27,8 +27,8 @@ export interface ScopeMapInput {
 	tasks: TaskSource;
 	/** 读这份地图的成员，自己不占一行。 */
 	selfId: string;
-	/** 判定终裁者单独列一行，截断时也不会被省掉。 */
-	reviewerId: string;
+	/** 判定终裁者单独列一行，截断时也不会被省掉。缺省时写成 leader（主 Agent 终裁）。 */
+	reviewerId?: string;
 	/** 成员行上限；超出时保留 cap-1 行并追加一行溢出提示，reviewer 行始终保留。 */
 	cap?: number;
 }
@@ -36,7 +36,7 @@ export interface ScopeMapInput {
 export const SCOPE_OPEN = "[TEAM SCOPE]";
 export const SCOPE_CLOSE = "[/TEAM SCOPE]";
 /** 块末固定声明：联系与写入权必须被明确切开。 */
-export const SCOPE_NOTICE = "联系与同伴消息不授予写入权，也不改变这张图。";
+export const SCOPE_NOTICE = "聊天板发言不授予写入权，也不改变这张图。";
 /** 默认上限：超过这个数量的成员行反而挤占真正的工作上下文。 */
 export const DEFAULT_SCOPE_CAP = 12;
 
@@ -87,9 +87,13 @@ function memberLine(member: ScopeMember, tasks: TaskSource): string {
 	return `- ${oneLine(member.id)} — ${oneLine(member.kind) || "member"} · ${oneLine(member.role) || "role unset"} — owns: ${ownsText}`;
 }
 
+/** 地图末行的缺省终裁者：没有指定 reviewer 时由主 Agent（Leader）直接判定。 */
+export const LEADER_REVIEWER = "leader";
+
 /**
  * 生成 [TEAM SCOPE] 围栏块：按 id 升序，跳过自己与 STOPPED 成员，每行带 owns 并集，
  * 末尾固定一行 reviewer 与一行「联系不授予写入权」的声明。
+ * reviewerId 缺省（或空白）时该行写 `- reviewer: leader`，不能少行也不能留空。
  * 成员数超过 cap 时只保留前 cap-1 行（给 reviewer 行让位）并追加「…另有 N 位见 status」。
  */
 export function scopeMapBlock(input: ScopeMapInput): string {
@@ -104,7 +108,7 @@ export function scopeMapBlock(input: ScopeMapInput): string {
 	if (hidden > 0) lines.push(`- …另有 ${hidden} 位见 status`);
 	// 空列表看不出是「没人」还是「渲染失败」，退化情况给一行明确说明。
 	if (lines.length === 0) lines.push("- (no other members)");
-	lines.push(`- reviewer: ${oneLine(input.reviewerId)}`);
+	lines.push(`- reviewer: ${oneLine(input.reviewerId) || LEADER_REVIEWER}`);
 	lines.push(SCOPE_NOTICE);
 	return [SCOPE_OPEN, ...lines, SCOPE_CLOSE].join("\n");
 }

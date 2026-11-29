@@ -15,8 +15,8 @@ function fixture(idle = true) {
 	const snapshot = observeLeaderStatus(pi, (state) => sent.push(state));
 	return {
 		snapshot, sent,
-		async emit(type: string, data = {}, isIdle = idle) {
-			for (const handler of handlers.get(type) ?? []) await handler({ type, ...data }, { isIdle: () => isIdle });
+		async emit(type: string, data = {}, isIdle = idle, ctxOverrides: Record<string, unknown> = {}) {
+			for (const handler of handlers.get(type) ?? []) await handler({ type, ...data }, { isIdle: () => isIdle, ...ctxOverrides });
 		},
 	};
 }
@@ -78,4 +78,85 @@ test("重载/替换会话清空旧工具，启动非空闲不误报空闲，工�
 	assert.deepEqual(f.snapshot(), { status: "IDLE", tools: [] });
 	await f.emit("tool_execution_end", { toolCallId: "1" });
 	assert.deepEqual(f.snapshot(), { status: "IDLE", tools: [] });
+});
+
+test("主会话 model 与 thinkingLevel 在 session_start、model_select、thinking_level_select 中实时更新且不泄露无关消息", async () => {
+	const f = fixture();
+	await f.emit(
+		"session_start",
+		{ reason: "startup" },
+		true,
+		{ model: { provider: "anthropic", id: "claude-sonnet-4-5" }, thinkingLevel: "high" },
+	);
+	assert.deepEqual(f.snapshot(), {
+		status: "IDLE",
+		tools: [],
+		model: "anthropic/claude-sonnet-4-5",
+		thinking: "high",
+	});
+	assert.deepEqual(f.sent.at(-1), f.snapshot());
+
+	await f.emit(
+		"agent_start",
+		{ prompt: "private prompt" },
+		false,
+		{ model: { provider: "anthropic", id: "claude-sonnet-4-5" }, thinkingLevel: "high" },
+	);
+	assert.deepEqual(f.snapshot(), {
+		status: "RUNNING",
+		tools: [],
+		model: "anthropic/claude-sonnet-4-5",
+		thinking: "high",
+	});
+
+	await f.emit(
+		"model_select",
+		{
+			model: { provider: "openai", id: "gpt-5.4", api: "responses", secretHeader: "private-key" },
+			previousModel: { provider: "anthropic", id: "claude-sonnet-4-5" },
+			source: "set",
+		},
+		false,
+		{ model: { provider: "openai", id: "gpt-5.4" }, thinkingLevel: "medium" },
+	);
+	assert.deepEqual(f.snapshot(), {
+		status: "RUNNING",
+		tools: [],
+		model: "openai/gpt-5.4",
+		thinking: "medium",
+	});
+	assert.deepEqual(f.sent.at(-1), f.snapshot());
+
+	await f.emit(
+		"thinking_level_select",
+		{ level: "xhigh", previousLevel: "medium", note: "private-thinking-note" },
+		false,
+		{ model: { provider: "openai", id: "gpt-5.4" }, thinkingLevel: "xhigh" },
+	);
+	assert.deepEqual(f.snapshot(), {
+		status: "RUNNING",
+		tools: [],
+		model: "openai/gpt-5.4",
+		thinking: "xhigh",
+	});
+	assert.deepEqual(f.sent.at(-1), f.snapshot());
+
+	await f.emit(
+		"agent_settled",
+		{ messages: [{ content: "private-settled-body" }] },
+		true,
+		{ model: { provider: "openai", id: "gpt-5.4" }, thinkingLevel: "xhigh" },
+	);
+	assert.deepEqual(f.snapshot(), {
+		status: "IDLE",
+		tools: [],
+		model: "openai/gpt-5.4",
+		thinking: "xhigh",
+	});
+
+	await f.emit("session_shutdown");
+	assert.deepEqual(f.snapshot(), { status: "UNKNOWN", tools: [] });
+	assert.equal("model" in f.snapshot(), false);
+	assert.equal("thinking" in f.snapshot(), false);
+	assert.doesNotMatch(JSON.stringify(f.sent), /private/u);
 });

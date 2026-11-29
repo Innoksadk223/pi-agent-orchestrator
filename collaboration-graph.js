@@ -7,7 +7,9 @@
 	"use strict";
 	var SVG = "http://www.w3.org/2000/svg";
 	var MAX_MESSAGES = 200, MAX_BURSTS = 8, RECENT_MS = 30000, BURST_MS = 2100;
-	var CARD_H = 96, CARD_GAP = 128, LEADER_H = 146;
+	/* 成员卡三行：名字+角色标签 / 动作 / 模型页脚。原来四行时是 122，抽掉角色行后收到 104；
+	 * 行间 30px 不变，成员列与连线锚点都按这两个常量算。 */
+	var CARD_H = 104, CARD_GAP = 134, LEADER_H = 146;
 	/* 并行：共享主干上的车道（最多 5 条，间距 7px）与统一涌动周期 1450ms。 */
 	var LANE_COUNT = 5, LANE_GAP = 7, FLOW_MS = 1450;
 	/* 自适应：画布宽跟着容器走，缩放退居保底——只有画布宽被下限顶住、比容器还宽时才等比缩小；
@@ -49,26 +51,74 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 .cg-heading { display:flex; align-items:baseline; justify-content:space-between; gap:10px; min-width:0; }
 /* 卡片高度是固定值时，overflow:hidden 的文本行会被 flex 压成几像素高；行一律不许缩，
  * 装不下就把卡片加高（layout 里按 scrollHeight 量），而不是把字挤扁。 */
-.cg-heading,.cg-role,.cg-stats,.cg-action { flex-shrink:0; }
-.cg-name { font-size:15px; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.cg-role { color:var(--cg-soft); font-size:12px; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.cg-heading,.cg-role,.cg-model,.cg-stats,.cg-action { flex-shrink:0; }
+.cg-name { font-size:16px; font-weight:700; letter-spacing:-0.02em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+/* 成员卡的定位做成名字后的描边胶囊：标签先让宽，名字后让宽，两者都带省略号。 */
+.cg-role-tag { flex:0 2 auto; min-width:0; max-width:100%; padding:0 6px; border:1px solid var(--cg-rule); border-radius:999px; color:var(--cg-soft); font-size:11px; font-weight:450; line-height:1.6; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.cg-node[data-leader="false"] .cg-heading { justify-content:flex-start; }
+.cg-node[data-leader="false"] .cg-name { flex:0 0 auto; min-width:0; }
+.cg-node[data-leader="false"] .cg-badge { margin-left:auto; }
+.cg-role { color:var(--cg-soft); font-size:13px; font-weight:450; line-height:1.35; margin-top:4px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.cg-model { display:flex; flex-wrap:nowrap; align-items:baseline; gap:6px; margin-top:6px; padding:0; border:0; background:transparent; min-width:0; font-family:var(--font-mono,ui-monospace); font-size:11px; line-height:1.35; color:var(--cg-soft); opacity:.78; white-space:nowrap; overflow:hidden; }
+/* 模型名固定单行：放不下就用省略号收尾，卡高不再随名字长短变化；
+ * 完整 model id（含 provider 与思考档）写在 .cg-model 的 title 上，hover 可见。 */
+.cg-model-name { flex:1 1 0; min-width:0; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.cg-model-thinking { flex-shrink:0; white-space:nowrap; padding:0 5px; border-radius:4px; background:rgb(20 60 45 / .06); color:var(--cg-soft); font-size:11px; line-height:1.3; }
+.cg-model[hidden] { display:none; }
 .cg-badge { flex-shrink:0; font-size:12px; font-weight:600; font-variant-numeric:tabular-nums; color:var(--cg-soft); white-space:nowrap; }
 .cg-badge[data-state="RUNNING"],.cg-badge[data-state="TOOL"] { color:var(--cg-blue); }
 .cg-badge[data-state="STARTING"],.cg-badge[data-state="RETRY"],.cg-badge[data-state="INTERRUPTED"] { color:var(--cg-warn); }
 .cg-badge[data-state="ERROR"] { color:var(--cg-red); }
 .cg-badge[data-state="SETTLED"] { color:var(--cg-green); }
-.cg-action { margin-top:auto; padding-top:8px; border-top:1px solid var(--cg-rule); font-size:12px; color:var(--cg-soft); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+/* 动作是卡面的主行，与角色同级（同为 13px），靠更重的字重与更亮的颜色区分；
+ * 不再用分隔线压制，工具名单独收进一个更小更淡的 span。 */
+.cg-action { margin-top:auto; padding-top:0; border-top:0; font-size:13px; line-height:1.4; font-weight:600; color:var(--cg-ink); opacity:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.cg-action-tool { font-size:11px; font-weight:450; color:var(--cg-soft); opacity:.72; }
+/* 动作行的起笔状态点：6px 实心点加一圆中性柔晕，颜色跟着状态走，和左缘状态竖条同源。
+ * 只是给动作行一个“活的”标记，文字仍是中性色，不靠彩色字拉分化。 */
+.cg-node[data-leader="false"] .cg-action::before { content:''; display:inline-block; width:5px; height:5px; margin-right:8px; border-radius:50%; vertical-align:1.5px; background:var(--cg-rail-idle); box-shadow:0 0 0 2.5px rgb(255 255 255 / .06); }
+.cg-node[data-leader="false"][data-state="RUNNING"] .cg-action::before,.cg-node[data-leader="false"][data-state="TOOL"] .cg-action::before { background:var(--cg-rail-run); }
+.cg-node[data-leader="false"][data-state="STARTING"] .cg-action::before,.cg-node[data-leader="false"][data-state="RETRY"] .cg-action::before,.cg-node[data-leader="false"][data-state="INTERRUPTED"] .cg-action::before { background:var(--cg-rail-warn); }
+.cg-node[data-leader="false"][data-state="ERROR"] .cg-action::before { background:var(--cg-rail-error); }
+.cg-node[data-leader="false"][data-state="SETTLED"] .cg-action::before { background:var(--cg-rail-settled); }
+/* 运行中的两种动效：动作点每 1.8s 外扩一圈柔光后散掉；徽标上一道浅高光每 4.4s 扫过一次。
+ * 只给 RUNNING / TOOL——静止、失败、已收边的成员一律不动，动起来就等于“还在干活”。 */
+/* 脉冲叠在原来那圈 2.5px 静光晕之上，不把静光晕顶掉。 */
+@keyframes cg-dot-pulse { 0% { box-shadow:0 0 0 2.5px rgb(255 255 255 / .06),0 0 0 0 rgb(255 255 255 / .30); } 70% { box-shadow:0 0 0 2.5px rgb(255 255 255 / .06),0 0 0 6px rgb(255 255 255 / 0); } 100% { box-shadow:0 0 0 2.5px rgb(255 255 255 / .06),0 0 0 0 rgb(255 255 255 / 0); } }
+@keyframes cg-badge-shine { 0% { background-position:150% 0; } 60%,100% { background-position:-50% 0; } }
+.cg-node[data-leader="false"][data-state="RUNNING"] .cg-action::before,.cg-node[data-leader="false"][data-state="TOOL"] .cg-action::before { animation:cg-dot-pulse 1.8s ease-out infinite; }
+.cg-node[data-leader="false"][data-state="RUNNING"] .cg-badge,.cg-node[data-leader="false"][data-state="TOOL"] .cg-badge { background-image:linear-gradient(100deg,currentColor,currentColor); background-size:200% 100%; -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent; animation:cg-badge-shine 4.4s linear infinite; }
+/* 白字没有更高的亮度可去，所以把底色压到 66%、让扫过的那一道回到满亮，才看得出光在走。
+ * 不支持 color-mix 时上面的单色渐变就是完全不变的原样。 */
+@supports (color:color-mix(in srgb,currentColor 50%,transparent)) {
+.cg-node[data-leader="false"][data-state="RUNNING"] .cg-badge,.cg-node[data-leader="false"][data-state="TOOL"] .cg-badge { background-image:linear-gradient(100deg,color-mix(in srgb,currentColor 74%,transparent) 26%,currentColor 50%,color-mix(in srgb,currentColor 74%,transparent) 74%); }
+}
+.cg-root[data-motion="off"] .cg-node[data-leader="false"] .cg-action::before,.cg-root[data-motion="off"] .cg-node[data-leader="false"] .cg-badge { animation:none; background-image:none; -webkit-text-fill-color:currentColor; }
+
+/* 标签默认永远跟在名字右边；只有紧凑模式那张真正的窄卡（内容区 164）才折到下一行、
+ * 退回纯文字，否则会缩成只剩一个字的空胶囊。 */
+.cg-node { container-type:inline-size; }
+/* 容器查询量的是卡的内容盒：320 宽的卡内容区 284，197 宽的紧凑卡只剩 164；230 落在两者之间。 */
+@container (max-width:230px) {
+.cg-heading { flex-wrap:wrap; }
+.cg-role-tag { order:3; flex:1 0 100%; margin-top:3px; padding:0; border:0; border-radius:0; }
+.cg-badge { order:2; margin-left:auto; }
+.cg-action { margin-top:7px; }
+.cg-model { margin-top:auto; }
+}
 .cg-node[aria-pressed="true"] { border-color:var(--cg-blue); background:rgb(255 255 255 / .7); }
 .cg-node[data-leader="true"] { padding:16px 18px; border-color:rgb(255 255 255 / .24); color:#fff; background:linear-gradient(165deg,rgb(22 80 60 / .97) 0%,rgb(13 58 43 / .97) 100%); }
 /* 窄画布里名字（88px）不该被 33px 的状态徽标挤成省略号：让徽标换到下一行。 */
 .cg-node[data-leader="true"] .cg-heading { flex-wrap:wrap; }
 .cg-node[data-leader="true"] .cg-name { font-size:19px; color:#fff; }
-.cg-node[data-leader="true"] .cg-role { color:rgb(255 255 255 / .72); margin-top:4px; }
+.cg-node[data-leader="true"] .cg-role { color:rgb(255 255 255 / .78); margin-top:4px; }
+.cg-node[data-leader="true"] .cg-model { color:rgb(255 255 255 / .62); border:0; background:transparent; margin-top:auto; padding-top:6px; opacity:1; }
+.cg-node[data-leader="true"] .cg-model-thinking { background:rgb(255 255 255 / .12); color:rgb(255 255 255 / .78); }
 .cg-node[data-leader="true"] .cg-badge { color:rgb(255 255 255 / .84); }
-.cg-node[data-leader="true"] .cg-action { color:rgb(255 255 255 / .88); border-top-color:rgb(255 255 255 / .2); }
-.cg-stats { display:flex; flex-wrap:wrap; gap:14px; margin-top:10px; font-family:var(--font-mono,ui-monospace); font-size:11px; color:rgb(255 255 255 / .72); }
+.cg-node[data-leader="true"] .cg-action { margin-top:10px; padding-top:0; border-top:0; color:#fff; opacity:.9; font-weight:600; }
+.cg-stats { display:flex; flex-wrap:wrap; gap:12px; margin-top:9px; font-family:var(--font-mono,ui-monospace); font-size:11px; color:rgb(255 255 255 / .62); }
 .cg-stat { display:flex; flex:0 0 auto; gap:4px; align-items:baseline; white-space:nowrap; }
-.cg-stat b { font-weight:650; font-size:13px; color:#fff; font-variant-numeric:tabular-nums; }
+.cg-stat b { font-weight:650; font-size:12px; color:rgb(255 255 255 / .92); font-variant-numeric:tabular-nums; }
 .cg-team { position:absolute; font-size:12px; font-weight:650; color:var(--cg-soft); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 /* 归属光带：4px 半透明带，与关系线及流光共轨，两端由脚本按自身走向渐隐。 */
 .cg-ribbon { fill:none; stroke:var(--cg-ribbon); stroke-width:4; stroke-linecap:round; stroke-linejoin:round; }
@@ -124,13 +174,41 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 .cg-hidden { color:var(--cg-soft); }
 .cg-offline { margin-left:auto; color:var(--cg-warn); }
 .cg-empty { position:absolute; color:var(--cg-soft); font-size:14px; padding:18px; }
-@media(prefers-reduced-motion:reduce) { .cg-node { transition:none; } .cg-flow,.cg-flow-glow,.cg-flow-head { animation:none; stroke-opacity:0; } }
+@media(prefers-reduced-motion:reduce) { .cg-node { transition:none; } .cg-flow,.cg-flow-glow,.cg-flow-head { animation:none; stroke-opacity:0; } .cg-node[data-leader="false"][data-state="RUNNING"] .cg-action::before,.cg-node[data-leader="false"][data-state="TOOL"] .cg-action::before,.cg-node[data-leader="false"][data-state="RUNNING"] .cg-badge,.cg-node[data-leader="false"][data-state="TOOL"] .cg-badge,.cg-node .cg-action::before { animation:none; background-image:none; -webkit-text-fill-color:currentColor; } }
 `;
 
 	function status(value) {
 		var key = String(value || "UNKNOWN").toUpperCase().split(" · ")[0];
 		if (key.indexOf("RETRY") === 0) return "RETRY";
 		return LABELS[key] ? key : "UNKNOWN";
+	}
+	function shortModel(model) {
+		var raw = String(model || "").trim();
+		if (!raw) return "";
+		var slash = raw.indexOf("/");
+		return slash >= 0 && slash < raw.length - 1 ? raw.slice(slash + 1) : raw;
+	}
+	function setModelMeta(n, model, thinking) {
+		var rawModel = String(model || "").trim();
+		var rawThinking = String(thinking || "").trim();
+		var displayModel = shortModel(rawModel);
+		var hasMeta = Boolean(displayModel || rawThinking);
+		n.modelRow.hidden = !hasMeta;
+		if (!hasMeta) {
+			n.modelName.textContent = "";
+			n.modelThinking.textContent = "";
+			n.modelThinking.hidden = true;
+			if (typeof n.modelRow.removeAttribute === "function") n.modelRow.removeAttribute("title");
+			else n.modelRow.title = "";
+			return "";
+		}
+		n.modelName.textContent = text(displayModel, 80);
+		n.modelName.hidden = !displayModel;
+		n.modelThinking.textContent = rawThinking ? text(rawThinking, 24) : "";
+		n.modelThinking.hidden = !rawThinking;
+		var full = [rawModel, rawThinking].filter(Boolean).join(" · ");
+		n.modelRow.title = text(full, 180);
+		return full;
 	}
 	function text(value, limit) { return String(value == null ? "" : value).slice(0, limit || 160); }
 	/* 同伴连线：两端都在卡片右缘，控制点统一向右撑开，读作向外让出的一条弧。 */
@@ -217,7 +295,9 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 		/* 两列之间的带宽是标签的家：紧凑布局留 64px，挤不下时先牺牲它（最低 16px）。 */
 		var gap = compact ? Math.min(64, Math.max(16, Math.round(w * 0.075))) : 40;
 		var memberX = Math.max(Math.round(w * (compact ? 320 : 420) / base), padL + leaderW + gap);
-		var memberW = Math.max(168, Math.round(w * (compact ? 250 : 278) / base));
+		/* 成员列 320/288：角色标签与名字同排、名字又放大到 17px 后，278 的旧宽装不下
+		 * “名字 + 描边角色标签 + 状态徽标”，名字会先被截断；余量从列右侧的空白里取（同伴弧仍在外侧展开）。 */
+		var memberW = Math.max(168, Math.round(w * (compact ? 288 : 320) / base));
 		/* 硬下限不让步：放不下就把成员列整体左移，最后才由画布宽的下限（560/640）兑底。 */
 		if (memberX + memberW > w - 12) memberX = Math.max(padL + leaderW + 16, w - 12 - memberW);
 		var lowTrunk = padL + leaderW + 16, highTrunk = memberX - 12, target = memberX - Math.round(w * 80 / base);
@@ -266,8 +346,13 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 		legend.appendChild(hiddenNote); legend.appendChild(offline); shell.appendChild(legend); root.appendChild(shell);
 
 		function makeNode(key, isLeader) {
-			var button = el(isLeader ? "div" : "button", "cg-node"), heading = el("div", "cg-heading"), name = el("span", "cg-name"), badge = el("span", "cg-badge"), role = el("div", "cg-role"), action = el("div", "cg-action");
-			heading.appendChild(name); heading.appendChild(badge); button.appendChild(heading); button.appendChild(role);
+			var button = el(isLeader ? "div" : "button", "cg-node"), heading = el("div", "cg-heading"), name = el("span", "cg-name"), badge = el("span", "cg-badge"), role = el(isLeader ? "div" : "span", isLeader ? "cg-role" : "cg-role-tag"), modelRow = el("div", "cg-model"), modelName = el("span", "cg-model-name"), modelThinking = el("span", "cg-model-thinking"), action = el("div", "cg-action");
+			/* 成员卡的定位不进正文流：它做成名字后的描边小标签，卡面就只剩“名字+角色 / 动作 / 模型”三层。
+			 * 主卡保留独立一行：它的“主会话 · 团队调度与回报”是句子，不是标签。 */
+			heading.appendChild(name);
+			if (!isLeader) heading.appendChild(role);
+			heading.appendChild(badge); button.appendChild(heading);
+			if (isLeader) button.appendChild(role);
 			var rail = null, stats = null, statValues = [];
 			if (isLeader) {
 				stats = el("div", "cg-stats");
@@ -276,14 +361,17 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 					item.appendChild(value); item.appendChild(el("span", "", pair[0]));
 					stats.appendChild(item); statValues.push(value);
 				});
-				button.appendChild(stats);
 			} else { rail = el("span", "cg-rail"); rail.setAttribute("aria-hidden", "true"); button.appendChild(rail); }
 			button.appendChild(action);
+			/* 主卡的计数排在动作之下：DOM 顺序与视觉顺序一致（动作是主行，计数是脚注），不用 CSS order 倒置。 */
+			if (stats) button.appendChild(stats);
+			modelRow.appendChild(modelName); modelRow.appendChild(modelThinking); modelRow.hidden = true;
+			button.appendChild(modelRow);
 			button.dataset.leader = String(isLeader);
 			button.dataset.key = key;
 			if (!isLeader) { button.type = "button"; button.setAttribute("aria-pressed", "false"); button.addEventListener("click", function () { setSelected(key); if (opts.onSelect) opts.onSelect(key); }); }
 			canvas.appendChild(button);
-			return { key: key, element: button, name: name, badge: badge, role: role, action: action, rail: rail, stats: stats, statValues: statValues, raw: {}, box: null, bases: [], ports: [], flow: null, flowGlow: null, flowHead: null };
+			return { key: key, element: button, name: name, badge: badge, role: role, modelRow: modelRow, modelName: modelName, modelThinking: modelThinking, action: action, rail: rail, stats: stats, statValues: statValues, raw: {}, box: null, bases: [], ports: [], flow: null, flowGlow: null, flowHead: null };
 		}
 		var main = makeNode("@leader", true), empty = el("div", "cg-empty", "暂无成员。注册团队后在此显示。");
 		canvas.appendChild(empty);
@@ -291,29 +379,41 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 
 		function setBadge(n, value) { var s = status(value); n.badge.textContent = LABELS[s]; n.badge.dataset.state = s; n.element.dataset.state = s; return s; }
 		function isActive(n) { return ACTIVE[n.element.dataset.state] === 1; }
+		/* 动作分两级返回：main 是阶段（13px），tool 是工具名（11px 淡字）。两者拼回的字面量与
+		 * 改动前一致，测试断言的文案不用变；工具名只在确实带工具的阶段才拆出来。 */
 		function actionFor(raw, s) {
 			var comm = raw.communication;
-			if (comm && comm.active) return "回答同伴" + (comm.label && comm.label !== "回答同伴" ? " · " + text(comm.label, 40) : "") + (comm.detail && /^工具|执行工具/.test(comm.label) ? " · " + text(comm.detail, 40) : "");
-			if (s === "STARTING") return "准备成员会话";
-			if (s === "ERROR") return "本轮运行出错";
-			if (s === "STOPPED" || s === "INTERRUPTED") return raw.control && raw.control.canResume ? "手动暂停，等待继续" : "本轮已中断";
-			if (s === "APPROVED") return "已授权，尚未开工";
-			if (s === "IDLE" || s === "SETTLED") return "当前无活动任务";
-			if (s === "UNKNOWN") return "暂无实时状态";
-			if (s === "RETRY") return "自动重试中";
-			if (raw.action) return text(raw.action, 96);
+			if (comm && comm.active) return { main: "回答同伴" + (comm.label && comm.label !== "回答同伴" ? " · " + text(comm.label, 40) : ""), tool: comm.detail && /^工具|执行工具/.test(comm.label) ? text(comm.detail, 40) : "" };
+			if (s === "STARTING") return { main: "准备成员会话" };
+			if (s === "ERROR") return { main: "本轮运行出错" };
+			if (s === "STOPPED" || s === "INTERRUPTED") return { main: raw.control && raw.control.canResume ? "手动暂停，等待继续" : "本轮已中断" };
+			if (s === "APPROVED") return { main: "已授权，尚未开工" };
+			if (s === "IDLE" || s === "SETTLED") return { main: "当前无活动任务" };
+			if (s === "UNKNOWN") return { main: "暂无实时状态" };
+			if (s === "RETRY") return { main: "自动重试中" };
+			if (raw.action) return { main: text(raw.action, 96) };
 			var activities = raw.activities || (raw.state && raw.state.activities) || [];
 			var phases = ["思考中", "执行工具", "工具完成", "工具失败", "压缩上下文"];
-			for (var i = activities.length - 1; i >= 0; i--) { var a = activities[i]; if (phases.indexOf(a.label) >= 0) return text(a.label + (a.detail && /^工具|执行工具/.test(a.label) ? " · " + a.detail : ""), 96); }
-			return "等待阶段事件";
+			for (var i = activities.length - 1; i >= 0; i--) { var a = activities[i]; if (phases.indexOf(a.label) >= 0) return { main: text(a.label, 96), tool: a.detail && /^工具|执行工具/.test(a.label) ? text(a.detail, 40) : "" }; }
+			return { main: "等待阶段事件" };
+		}
+		/* 阶段与工具名合成一行：阶段留在正文，工具名收进一个更小更淡的 span。
+		 * 每次先写 textContent（真 DOM 里会清掉上一条的 span），再追加新的工具名。 */
+		function setAction(n, main, tool) {
+			n.action.textContent = main;
+			n.action.title = tool ? main + " · " + tool : main;
+			if (tool) n.action.appendChild(el("span", "cg-action-tool", " · " + tool));
 		}
 		function updateNode(n, raw) {
 			n.raw = raw;
 			n.name.textContent = text(raw.id || raw.name, 100);
 			n.role.textContent = text(raw.role || "团队成员", 180);
+			var modelFull = setModelMeta(n, raw.model, raw.thinking);
 			var s = setBadge(n, raw.communication && raw.communication.active ? raw.communication.status : raw.status || (raw.state && raw.state.status));
-			n.action.textContent = actionFor(raw, s); n.action.title = n.action.textContent; n.name.title = n.name.textContent; n.role.title = n.role.textContent;
-			n.element.setAttribute("aria-label", n.name.textContent + "，" + LABELS[s] + "，" + n.action.textContent + "，展开详情");
+			var act = actionFor(raw, s);
+			setAction(n, act.main, act.tool);
+			n.name.title = n.name.textContent; n.role.title = n.role.textContent;
+			n.element.setAttribute("aria-label", [n.name.textContent, LABELS[s], modelFull, n.action.title, "展开详情"].filter(Boolean).join("，"));
 		}
 		function renderStats() {
 			var active = 0, queued = 0;
@@ -327,10 +427,10 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 			main.statValues[2].textContent = String(queued);
 		}
 		function renderLeader() {
-			main.name.textContent = "主 Agent"; main.role.textContent = "主会话 · 团队调度与回报";
+			main.name.textContent = "Leader"; main.role.textContent = "主会话 · 团队调度与回报";
+			setModelMeta(main, connected ? leader.model : "", connected ? leader.thinking : "");
 			var s = setBadge(main, connected ? leader.status : "UNKNOWN");
-			main.action.textContent = !connected ? "连接中断，等待快照恢复" : s === "TOOL" ? "工具 · " + ((leader.tools || []).slice(0, 2).map(function (t) { return text(t, 30); }).join(" / ") || "执行中") : s === "RUNNING" ? "处理当前回合" : s === "IDLE" ? "等待下一步" : "暂无主会话状态";
-			main.action.title = main.action.textContent;
+			setAction(main, !connected ? "连接中断，等待快照恢复" : s === "TOOL" ? "工具 · " + ((leader.tools || []).slice(0, 2).map(function (t) { return text(t, 30); }).join(" / ") || "执行中") : s === "RUNNING" ? "处理当前回合" : s === "IDLE" ? "等待下一步" : "暂无主会话状态");
 			offline.textContent = !connected ? "断连 · 动效已停止" : "";
 			renderStats();
 		}
@@ -341,10 +441,44 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 			var value = Math.ceil(Number(element.scrollHeight) || 0);
 			return value > 0 ? value + 2 : fallback;
 		}
-		/* 主卡内容（名字、角色、三项计数、动作）在窄画布里会换成多行：内容超过已有高度时
-		 * 要重排一次把卡片长高，否则那几行只能靠压缩自己挤进固定高度。 */
+		/* 主卡内容（名字、角色、模型、三项计数、动作）在窄画布里会换成多行：内容超过已有高度时
+		 * 要重排一次把卡片长高，否则那几行只能靠压缩自己挤进固定高度。
+		 * 固定高度下 flex 列的 scrollHeight 在部分浏览器会漏掉 bottom padding，临时放开 height 量 offsetHeight；
+		 * 量不到（假 DOM）时退回 contentHeight。 */
+		function naturalLeaderHeight() {
+			var prev = main.element.style.height;
+			main.element.style.height = "auto";
+			var natural = Math.ceil(Number(main.element.offsetHeight) || 0);
+			main.element.style.height = prev;
+			return natural > 0 ? natural : contentHeight(main.element, LEADER_H);
+		}
 		function leaderOverflow() {
-			return !!main.box && contentHeight(main.element, LEADER_H) > main.box.height + 0.5;
+			return !!main.box && naturalLeaderHeight() > main.box.height + 0.5;
+		}
+		/* 成员卡也要按内容长高：模型名换行后内容会超过 CARD_H。成员卡上有 3px 错位的装饰底板，
+		 * scrollHeight 会比内容多出几像素，所以临时放开高度量 offsetHeight；量不到再退回 scrollHeight。
+		 * 先统一放宽、再逐张读、最后还原，避免每张卡各冲刷一次布局。 */
+		function naturalHeights() {
+			var entries = [], heights = new Map();
+			nodes.forEach(function (n, key) { entries.push([n, key, n.element.style.height]); n.element.style.height = "auto"; });
+			entries.forEach(function (entry) {
+				var natural = Math.ceil(Number(entry[0].element.offsetHeight) || 0);
+				heights.set(entry[1], natural > 0 ? natural : contentHeight(entry[0].element, CARD_H));
+			});
+			entries.forEach(function (entry) { entry[0].element.style.height = entry[2]; });
+			return heights;
+		}
+		/* 命中缓存的补重排：内容长高（模型名换行）或长高后又变矮（换了短模型名）都要重排一次，
+		 * 否则卡片要么盖住下一张，要么白留一块高出来的空白。 */
+		function memberOverflow() {
+			var heights = naturalHeights(), changed = false;
+			nodes.forEach(function (n) {
+				if (changed || !n.box) return;
+				var natural = heights.get(n.key) || 0;
+				if (natural > n.box.height + 0.5) changed = true;
+				else if (n.box.height > CARD_H + 0.5 && natural < n.box.height - 0.5) changed = true;
+			});
+			return changed;
 		}
 		/* 量的是滚动区的内容宽：root 上那 1px 边框不算画布空间，拿 root.clientWidth 当图宽会让
 		 * 缩放后仍差出 2px，平白留一条横向滚动条；未挂载（宽 0）时回退到 root。 */
@@ -371,22 +505,28 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 			var width = canvasWidth(viewportWidth() || root.clientWidth, compact), box = graphMetrics(width, compact);
 			var key = (compact ? "s" : "l") + width + Array.from(nodes.keys()).join("\u0001");
 			/* 成员与画布宽都没变时 layoutKey 命中，只重算缩放，不重建节点与线条；
-			 * 只有主卡内容偷偷长高（计数换行）时补一次重排。 */
-			if (!force && key === layoutKey && !leaderOverflow()) { applyFit(); return; }
+			 * 只有主卡或成员卡内容偷偷长高（计数换行、模型名换行）时补一次重排。 */
+			if (!force && key === layoutKey && !leaderOverflow() && !memberOverflow()) { applyFit(); return; }
 			layoutKey = key; stopBursts();
 			headings.forEach(function (h) { h.remove(); }); headings = [];
 			var memberX = box.memberX, memberW = box.memberW, groups = new Map(), y = 24, firstY = null, lastY = null, placed = 0;
 			nodes.forEach(function (n) { var team = n.raw.team || "default"; if (!groups.has(team)) groups.set(team, []); groups.get(team).push(n); });
+			/* 先给成员卡落定列宽，再一次性量各自自然高：模型名换行会让卡片高于 CARD_H，
+			 * 后面卡片的 y 与连线锚点都按量到的真实高度走，不会压到下一张卡。 */
+			nodes.forEach(function (n) { n.element.style.width = memberW + "px"; });
+			var heights = naturalHeights();
 			groups.forEach(function (list, team) {
 				var h = el("div", "cg-team", text(team, 100) + " · " + (list.length + (hiddenTeams.get(team) || 0)) + " 位成员");
 				Object.assign(h.style, { left: memberX + "px", top: y + "px", width: memberW + "px" });
 				canvas.appendChild(h); headings.push(h); y += 34;
 				list.forEach(function (n) {
 					if (firstY == null) firstY = y;
+					var memberH = Math.max(CARD_H, heights.get(n.key) || 0);
+					setBox(n, memberX, y, memberW, memberH);
 					/* 主 Agent 只对齐整张图最前 4 位成员，跨团队时不会随最后一个团队下漂。 */
-					if (placed < 4) lastY = y + CARD_H;
+					if (placed < 4) lastY = y + memberH;
 					placed++;
-					setBox(n, memberX, y, memberW, CARD_H); y += CARD_GAP;
+					y += memberH + (CARD_GAP - CARD_H);
 				});
 				y += 10;
 			});
@@ -396,7 +536,7 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 			setBox(main, box.leaderX, leaderY, box.leaderW, LEADER_H);
 			/* 先按常规高度排一次拿到真实宽度，再量内容：窄画布里三行计数、角色、动作加起来会超过 146，
 			 * 那就把主卡加高并重新居中，而不是让那几行被压成 4px 高的条。 */
-			var leaderH = Math.max(LEADER_H, contentHeight(main.element, LEADER_H));
+			var leaderH = Math.max(LEADER_H, naturalLeaderHeight());
 			if (leaderH !== LEADER_H) {
 				leaderY = firstY == null ? 148 : Math.min(320, Math.max(24, (firstY + lastY) / 2 - leaderH / 2));
 				setBox(main, box.leaderX, leaderY, box.leaderW, leaderH);
@@ -696,10 +836,10 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 			hiddenNote.textContent = hiddenCount ? "已隐藏 " + hiddenCount + " 位已停止成员" : "";
 			layout(false); syncFlows(); applySelection(); renderStats();
 		}
-		function setLeaderState(value) { if (destroyed) return; leader = value && typeof value === "object" ? value : { status: "UNKNOWN", tools: [] }; renderLeader(); }
+		function setLeaderState(value) { if (destroyed) return; leader = value && typeof value === "object" ? value : { status: "UNKNOWN", tools: [] }; renderLeader(); layout(false); }
 		function applyMotion() { shell.dataset.motion = visible && connected && motion ? "on" : "off"; }
 		function setVisible(value) { if (destroyed) return; visible = value !== false; applyMotion(); if (!visible) { stopBursts(); if (expiry != null) cancelTimeout(expiry); expiry = null; } else renderEdges(); }
-		function setConnected(value) { if (destroyed) return; connected = value !== false; applyMotion(); if (!connected) { stopBursts(); if (expiry != null) cancelTimeout(expiry); expiry = null; } else renderEdges(); renderLeader(); }
+		function setConnected(value) { if (destroyed) return; connected = value !== false; applyMotion(); if (!connected) { stopBursts(); if (expiry != null) cancelTimeout(expiry); expiry = null; } else renderEdges(); renderLeader(); layout(false); }
 		function setReducedMotion(value) { motion = !value; applyMotion(); if (!motion) stopBursts(); }
 		function onMotion(event) { if (opts.reducedMotion === undefined) setReducedMotion(event.matches); }
 		if (mql && mql.addEventListener) mql.addEventListener("change", onMotion);

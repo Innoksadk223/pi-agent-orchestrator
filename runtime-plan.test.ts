@@ -1,20 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+	type CompatibilityPort,
 	type ExecutionTask,
 	type ExecutionTaskStatus,
 	healthLevelFor,
-	MAX_MEMBER_MESSAGE_CHARS,
-	MAX_MEMBER_MESSAGE_QUEUE_PER_RECEIVER,
-	MAX_REPORT_MESSAGES,
 	MEMBER_HEALTH_THRESHOLDS,
 	migrateState,
 	parseReportEnvelope,
+	type PlanInput,
 	planConfirmation,
 	resolveTaskCancellation,
 	runnableBatches,
-	type TeamRecord,
 	STATE_SCHEMA_VERSION,
+	TeamRuntime,
+	type RuntimeContext,
+	type TeamRecord,
 	type TeamState,
 	validateToolRequest,
 } from "./runtime.ts";
@@ -149,9 +150,9 @@ test("runnable batches group parallel-safe tasks and queue the rest with a reaso
 		},
 	} as unknown as TeamRecord;
 	const { batches, queued } = runnableBatches(team);
-	assert.deepEqual(batches[0], ["t1", "t2"], "成员互异且路径不冲突的任务合成一批并行");
+	assert.deepEqual(batches[0], ["t1", "t2", "t5"], "成员互异且路径不冲突的任务合成一批并行；kind 不再限制任务指派");
 	assert.deepEqual(batches[1], ["t3", "t4"], "同一成员的第二件事排到下一批");
-	assert.equal(queued.find((item) => item.id === "t5")?.reason, "rev is not a coder");
+	assert.equal(queued.some((item) => item.reason.includes("not a coder")), false, "没有 kind 队列理由");
 	team.members.a.status = "RUNNING";
 	assert.equal(runnableBatches(team).queued.find((item) => item.id === "t1")?.reason, "a is busy");
 });
@@ -257,7 +258,7 @@ test("public schema is one transport-compatible object with runtime-required fie
 	assert.equal(schema.additionalProperties, false);
 	assert.deepEqual(schema.required, ["action"]);
 	for (const field of [
-		"plan", "taskId", "taskIds", "reviewRoundId", "expertRoundId", "expertId", "objective", "member",
+		"plan", "taskId", "taskIds", "reviewRoundId", "verdict", "fixPrompt", "expertRoundId", "expertId", "objective", "member",
 		"requestId", "answer", "message", "background", "timeout", "auto", "full", "expectedRevision", "validateOnly",
 	]) assert.ok(field in schema.properties, `${field} remains available at the harness boundary`);
 });
@@ -371,7 +372,7 @@ test("legacy snapshots default missing requests to OPEN and keep pending message
 	delete (team as unknown as { memberMessages?: unknown }).memberMessages;
 	const recovered = migrateState(legacy, "t0");
 	assert.deepEqual(recovered.teams.default.pendingRequests, []);
-	assert.deepEqual(recovered.teams.default.memberMessages, []);
+	assert.equal((recovered.teams.default as unknown as { memberMessages?: unknown }).memberMessages, undefined, "旧私信字段迁移后不再存在");
 
 	const withState = structuredClone(stateWithPlan());
 	withState.schemaVersion = 1 as unknown as typeof STATE_SCHEMA_VERSION;
@@ -382,16 +383,23 @@ test("legacy snapshots default missing requests to OPEN and keep pending message
 		{ id: "r3", fromType: "execution", fromId: "t1", kind: "dependency", text: "已关闭", createdAt: "t0", status: "RESOLVED", resolvedAt: "t0" },
 	];
 	withState.teams.default.memberMessages = [
-		{ id: "m1", to: "c", fromType: "review", fromId: "r1", text: "待投递", createdAt: "t0" },
-		{ id: "m2", to: "c", fromType: "review", fromId: "r1", text: "已投递", createdAt: "t0", deliveredAt: "t0" },
+		{ id: "m1", to: "c", fromType: "review", fromId: "r1", text: "排队的旧消息", createdAt: "t0" },
+		{ id: "m2", to: "leader", fromId: "r1", text: "给 Leader 的旧消息", createdAt: "t1" },
 	];
 	const migrated = migrateState(withState, "t0").teams.default;
 	assert.equal(migrated.pendingRequests[0].status, "OPEN");
 	assert.equal(migrated.pendingRequests[1].status, "ANSWERED");
 	assert.equal(migrated.pendingRequests[1].answer, "a");
 	assert.equal(migrated.pendingRequests[2].status, "RESOLVED");
-	assert.equal(migrated.memberMessages[0].deliveredAt, undefined, "missing deliveredAt keeps the message pending");
-	assert.equal(migrated.memberMessages[1].deliveredAt, "t0");
+	// 旧私信按时间顺序变成 answer 帖：收件人成为提及，发给 leader 的不算提及。
+	const channel = migrated.channel ?? [];
+	assert.equal(channel.length, 2, "旧消息逐条迁移成帖");
+	assert.deepEqual(channel.map((post) => [post.seq, post.kind, post.mentions]), [
+		[1, "answer", ["c"]],
+		[2, "answer", []],
+	]);
+	assert.equal(channel[0].from, "r1", "没有 fromPeer 时用 fromId 作为作者");
+	assert.equal((migrated as unknown as { memberMessages?: unknown }).memberMessages, undefined, "迁移后删除旧字段");
 });
 
 test("healthLevelFor applies fixed thresholds with the highest level and an alert-only reason", () => {
@@ -423,15 +431,130 @@ test("healthLevelFor applies fixed thresholds with the highest level and an aler
 	assert.equal(healthLevelFor({ ...base, repeatedTool: "read", repeatedToolRuns: 2 }).level, "NORMAL");
 });
 
-test("report envelopes bound controlled messages by count, member id shape, and length", () => {
-	const envelope = `body\n${JSON.stringify({ agent_team_report: { type: "execution", taskId: "a", status: "SUBMITTED", summary: "s", evidence: [], requests: [], messages: [{ to: "coder", text: "hi" }] } })}`;
-	assert.deepEqual(parseReportEnvelope(envelope, "execution").messages, [{ to: "coder", text: "hi" }]);
-	const tooMany = `body\n${JSON.stringify({ agent_team_report: { type: "execution", taskId: "a", status: "SUBMITTED", summary: "s", evidence: [], requests: [], messages: Array.from({ length: MAX_REPORT_MESSAGES + 1 }, (_, i) => ({ to: "coder", text: `m${i}` })) } })}`;
-	assert.throws(() => parseReportEnvelope(tooMany, "execution"), /messages must contain at most/u);
-	const badTarget = `body\n${JSON.stringify({ agent_team_report: { type: "execution", taskId: "a", status: "SUBMITTED", summary: "s", evidence: [], requests: [], messages: [{ to: "not an id", text: "hi" }] } })}`;
-	assert.throws(() => parseReportEnvelope(badTarget, "execution"), /not a valid member id/u);
-	const oversized = `body\n${JSON.stringify({ agent_team_report: { type: "execution", taskId: "a", status: "SUBMITTED", summary: "s", evidence: [], requests: [], messages: [{ to: "coder", text: "x".repeat(MAX_MEMBER_MESSAGE_CHARS + 1) }] } })}`;
-	assert.throws(() => parseReportEnvelope(oversized, "execution"), new RegExp(`1-${MAX_MEMBER_MESSAGE_CHARS}`, "u"));
-	// 每条消息有独立上限；接收者队列上限由运行时入队路径维护(runtime 集成测试)。
-	assert.equal(MAX_MEMBER_MESSAGE_QUEUE_PER_RECEIVER, 20);
+test("report envelopes reject the removed messages field for all three kinds", () => {
+	// 顶层 messages 曾是一条半死的写通道：现在它必须像任何未知字段一样被拒绝。
+	const envelope = (report: Record<string, unknown>) => `body\n${JSON.stringify({ agent_team_report: report })}`;
+	const legacy = [{ to: "coder", text: "hi" }];
+	const execution = { type: "execution", taskId: "a", status: "SUBMITTED", summary: "s", evidence: [], requests: [], messages: legacy };
+	assert.throws(() => parseReportEnvelope(envelope(execution), "execution"), /unsupported fields: messages/u);
+	const review = { type: "review", reviewRoundId: "r", summary: "s", evidence: [], requests: [], messages: legacy, decisions: [{ taskId: "a", verdict: "VERIFIED" }] };
+	assert.throws(() => parseReportEnvelope(envelope(review), "review"), /unsupported fields: messages/u);
+	const expert = { type: "expert", expertRoundId: "e", summary: "s", evidence: [], requests: [], messages: legacy };
+	assert.throws(() => parseReportEnvelope(envelope(expert), "expert"), /unsupported fields: messages/u);
+	// 合法信封仍被接受，且不再带 messages 字段。
+	const clean = envelope({ type: "execution", taskId: "a", status: "SUBMITTED", summary: "s", evidence: [], requests: [] });
+	assert.equal("messages" in parseReportEnvelope(clean, "execution"), false);
+});
+
+test("plan confirmation renders the Leader as reviewer when reviewerId is absent", () => {
+	const text = planConfirmation(
+		"t1",
+		{
+			configs: { solo: { ...member("solo"), model: { provider: "p", id: "m" }, thinking: "medium", tools: [] } },
+			memberKinds: { solo: "product" },
+			tasks: { impl: task("impl", "solo", "READY") },
+			acceptance: ["done"],
+		},
+		1,
+	);
+	assert.match(text, /## Roster \(1\)/u);
+	assert.match(text, /\*\*Reviewer:\*\* leader/u);
+	assert.doesNotMatch(text, /Reviewer changed/u);
+});
+
+test("validateToolRequest accepts one-member plans without reviewerId and rejects unknown reviewers", async () => {
+	const context: RuntimeContext = {
+		cwd: "/tmp",
+		mode: "json",
+		model: { provider: "p", id: "m" },
+		thinking: "medium",
+		trusted: true,
+		hasUI: false,
+		parentPersisted: true,
+		capabilities: { appendEntry: true, getBranch: true },
+		confirm: async () => true,
+		appendSnapshot: () => {},
+	};
+	const runtime = new TeamRuntime({} as CompatibilityPort, () => "t0");
+	const plan: PlanInput = {
+		members: [{ id: "solo", kind: "product", role: "全栈交付", instructions: "实现并自检。" }],
+		tasks: [{ id: "x", memberId: "solo", objective: "交付 X。", ownedPaths: ["src/x"], acceptance: ["X 完成"] }],
+		acceptance: ["done"],
+	};
+	// 单成员 + 非 coder 领任务 + 无 reviewerId：validateOnly 跑完全部语义校验。
+	await runtime.execute({ action: "plan", plan, validateOnly: true }, context);
+	await assert.rejects(
+		runtime.execute({ action: "plan", plan: { ...plan, reviewerId: "ghost" }, validateOnly: true }, context),
+		/reviewerId ghost must name a planned member/u,
+	);
+});
+
+test("review needs a plan reviewer and points to verify when reviewerId is absent", () => {
+	const planned = stateWithPlan({ a: task("a", "c", "SUBMITTED") });
+	delete planned.teams.default.plan!.reviewerId;
+	assert.throws(
+		() => validateToolRequest({ action: "review", reviewRoundId: "r", taskIds: ["a"] }, planned),
+		/use verify \{taskId, verdict\}/u,
+	);
+});
+
+test("verify validates taskId, verdict and the fixPrompt rules, and no other action carries them", () => {
+	const planned = stateWithPlan({ a: task("a", "c", "SUBMITTED") });
+	assert.throws(() => validateToolRequest({ action: "verify", verdict: "VERIFIED" }, planned), /verify requires taskId/u);
+	assert.throws(() => validateToolRequest({ action: "verify", taskId: "a" }, planned), /requires verdict/u);
+	assert.throws(
+		() => validateToolRequest({ action: "verify", taskId: "a", verdict: "VERIFIED", fixPrompt: "x" }, planned),
+		/VERIFIED forbids fixPrompt/u,
+	);
+	assert.throws(
+		() => validateToolRequest({ action: "verify", taskId: "a", verdict: "FIX_REQUIRED" }, planned),
+		/FIX_REQUIRED requires fixPrompt/u,
+	);
+	assert.throws(
+		() => validateToolRequest({ action: "verify", taskId: "a", verdict: "FIX_REQUIRED", fixPrompt: "   " }, planned),
+		/FIX_REQUIRED requires fixPrompt/u,
+	);
+	validateToolRequest({ action: "verify", taskId: "a", verdict: "VERIFIED" }, planned);
+	validateToolRequest({ action: "verify", taskId: "a", verdict: "FIX_REQUIRED", fixPrompt: "修复空输入" }, planned);
+	assert.throws(
+		() => validateToolRequest({ action: "verify", taskId: "a", verdict: "VERIFIED", member: { id: "c" } }, planned),
+		/verify forbids member/u,
+	);
+	assert.throws(
+		() => validateToolRequest({ action: "run", taskId: "a", verdict: "VERIFIED" }, planned),
+		/run forbids verdict\/fixPrompt/u,
+	);
+});
+
+test("plan registration refuses the leader id reserved for member uplink", async () => {
+	const ctx = {
+		cwd: "/tmp",
+		mode: "json" as const,
+		model: { provider: "p", id: "m" },
+		thinking: "medium" as const,
+		trusted: true,
+		hasUI: false,
+		parentPersisted: true,
+		capabilities: { appendEntry: true, getBranch: true },
+		confirm: async () => true,
+		appendSnapshot: () => {},
+	};
+	for (const id of ["leader", "Leader", "LEADER"]) {
+		const runtime = new TeamRuntime({} as CompatibilityPort, () => "t0");
+		const plan = {
+			members: [
+				{ id, kind: "coder" as const, role: "实现", instructions: "实现任务。" },
+				{ id: "rev", kind: "reviewer" as const, role: "评审", instructions: "只读评审。", tools: ["read"] },
+			],
+			reviewerId: "rev",
+			tasks: [{ id: "x", memberId: id, objective: "o", ownedPaths: ["src/x"], acceptance: ["ok"] }],
+			acceptance: ["done"],
+		};
+		// 大小写不敏感：任何写法都不得占用成员上行保留收件人的名字。
+		await assert.rejects(
+			runtime.execute({ action: "plan", plan, validateOnly: true }, ctx),
+			/reserved for the main agent/u,
+			id,
+		);
+	}
 });
