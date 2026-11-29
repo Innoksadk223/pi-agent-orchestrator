@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 import type { RpcClientLike, RpcStats } from "./compat.ts";
 import type { CompatibilityPort, PlanInput, RuntimeContext, TeamState } from "./runtime.ts";
-import { STATE_ENTRY_TYPE, TeamRuntime } from "./runtime.ts";
+import { STATE_ENTRY_TYPE, TeamRuntime, workspaceViolations } from "./runtime.ts";
 import { SCOPE_CLOSE, SCOPE_NOTICE, SCOPE_OPEN } from "./session-roster.ts";
 import { appendChannelPost } from "./team-channel.ts";
 import { MEMBER_IDENTITY_RULE } from "./compat.ts";
@@ -754,6 +754,53 @@ test("workspace drift names the injected peer message ids only when this attempt
 	assert.match(withInjection ?? "", /this turn injected channel posts: p1/u);
 
 	assert.notEqual(withoutInjection, withInjection, "有注入与无注入的告警文本必须不同");
+});
+
+// 并行批次里两个成员的写入落进同一份 git status 差集，无法归属到人：
+// 同伴正在写的 ownedPaths 不能记成自己的越界，真正无人认领的路径必须照旧报出来。
+test("并行派发不把同伴的合法写入记成自己的越界，串行与真越界的行为不变", async () => {
+	// 先确定纯函数层的语义：串行（不传同伴 scope）与并行（传了）各自的行为。
+	const before = new Set<string>();
+	const after = new Set(["src/a/file.ts", "src/b/file.ts", "outside.txt"]);
+	assert.deepEqual(workspaceViolations(before, after, ["src/a"]), ["outside.txt", "src/b/file.ts"], "串行行为不变");
+	assert.deepEqual(workspaceViolations(before, after, ["src/a"], ["src/b"]), ["outside.txt"], "同伴已认领的路径不算我的越界");
+	assert.deepEqual(workspaceViolations(before, after, [], ["src/a", "src/b"]), ["outside.txt"], "真越界仍要报");
+
+	// 并行实跑：同一次状态差集里同时出现两个人的合法写入。
+	const { runtime, compatibility, ctx } = await registered();
+	const cwd = ctx.cwd;
+	const audit = (root: string) => {
+		for (const [memberId, scope] of [["coder-a", "src/a"], ["coder-b", "src/b"]] as const) {
+			mkdirSync(join(root, scope), { recursive: true });
+			writeFileSync(join(root, scope, "file.ts"), `${memberId}\n`, "utf8");
+		}
+	};
+	execFileSync("git", ["init", "-q"], { cwd });
+	compatibility.outputsByMember["coder-a"] = [executionReport("task-a")];
+	compatibility.outputsByMember["coder-b"] = [executionReport("task-b")];
+	// 两个成员的回合真并行：同伴的写入会落在自己的前后快照之间。
+	compatibility.duringPrompt = () => audit(cwd);
+	await runtime.execute({ action: "parallel", taskIds: ["task-a", "task-b"], background: false }, ctx);
+	const members = runtime.getState().teams.default.members;
+	assert.equal(members["coder-a"].workspaceWarning, undefined, "coder-a 不得被记上 coder-b 的写入");
+	assert.equal(members["coder-b"].workspaceWarning, undefined, "coder-b 不得被记上 coder-a 的写入");
+
+	// 同一次并行里多写一个谁都没认领的文件：告警必须出现，且只点名它。
+	const second = await registered();
+	execFileSync("git", ["init", "-q"], { cwd: second.ctx.cwd });
+	second.compatibility.outputsByMember["coder-a"] = [executionReport("task-a")];
+	second.compatibility.outputsByMember["coder-b"] = [executionReport("task-b")];
+	second.compatibility.duringPrompt = (memberId) => {
+		audit(second.ctx.cwd);
+		writeFileSync(join(second.ctx.cwd, `stray-${memberId}.txt`), "out of every scope\n", "utf8");
+	};
+	await second.runtime.execute({ action: "parallel", taskIds: ["task-a", "task-b"], background: false }, second.ctx);
+	const warned = second.runtime.getState().teams.default.members;
+	for (const memberId of ["coder-a", "coder-b"]) {
+		const warning = warned[memberId].workspaceWarning;
+		assert.match(warning ?? "", new RegExp(`changed outside ownedPaths: stray-${memberId}\\.txt`, "u"), `${memberId} 必须报出真越界`);
+		assert.doesNotMatch(warning ?? "", /src\//u, `${memberId} 的告警不得点名同伴的合法写入`);
+	}
 });
 
 // ---------------------------------------------------------------------------

@@ -97,10 +97,6 @@
 		}
 		button, summary { font: inherit; }
 		button { color: inherit; }
-		:focus-visible {
-			outline: var(--rule-focus) solid var(--focus);
-			outline-offset: var(--space-2xs);
-		}
 		.sr-only {
 			position: absolute;
 			width: 1px;
@@ -157,10 +153,6 @@
 			border-radius: 50%;
 			background: var(--surface);
 		}
-		.connection[data-state="live"]::before {
-			border-color: var(--accent-ink);
-			background: var(--accent);
-		}
 		.connection[data-state="ended"]::before {
 			border-radius: var(--radius-sm);
 			background: var(--ink-soft);
@@ -179,7 +171,6 @@
 			border-inline-end: var(--rule-thin) solid var(--summary-rule);
 		}
 		.metric:first-child { background: var(--summary-strong); }
-		.metric:last-child { border-inline-end: 0; }
 		.metric-label {
 			display: block;
 			color: var(--summary-soft);
@@ -198,11 +189,6 @@
 			font-variant-numeric: tabular-nums;
 			line-height: 1;
 			white-space: nowrap;
-		}
-		#active-count {
-			color: var(--accent);
-			font-size: var(--text-xl);
-			font-weight: 700;
 		}
 
 		.workbench {
@@ -229,13 +215,7 @@
 			font-weight: 600;
 			cursor: pointer;
 		}
-		.view-button[aria-pressed="true"] {
-			border-color: var(--accent-ink);
-			background: var(--accent-soft);
-			color: var(--accent-ink);
-		}
 		.graph-view { display: none; min-width: 0; padding: var(--space-md); }
-		.graph-view__head { margin-bottom: var(--space-sm); }
 		.graph-hint { margin: 0; color: var(--ink-faint); font-size: var(--text-sm); }
 		.graph-root { min-width: 0; }
 		.panel-close {
@@ -311,10 +291,6 @@
 			text-align: start;
 			cursor: pointer;
 			transition: background-color var(--dur-short) var(--ease-out), border-color var(--dur-short) var(--ease-out), transform var(--dur-micro) var(--ease-out);
-		}
-		.member-button[aria-selected="true"] {
-			border-color: var(--accent-ink);
-			background: var(--accent-soft);
 		}
 		.member-mark {
 			width: var(--text-2xs);
@@ -426,36 +402,6 @@
 			font-family: var(--font-display);
 			font-size: var(--text-lg);
 		}
-		.panel-content[hidden], .panel-empty[hidden] { display: none; }
-		.member-header {
-			display: grid;
-			gap: var(--space-2xs);
-			padding: var(--space-sm) clamp(var(--space-md), 3vw, var(--space-xl));
-			border-bottom: var(--rule-thin) solid var(--rule-strong);
-			background: var(--surface);
-		}
-		.member-heading-row {
-			display: flex;
-			flex-wrap: wrap;
-			align-items: flex-start;
-			justify-content: space-between;
-			gap: var(--space-sm);
-			min-width: 0;
-		}
-		.member-heading {
-			flex: 1 1 12rem;
-			min-width: 0;
-		}
-		.member-heading h1 {
-			min-width: 0;
-			margin: 0;
-			font-family: var(--font-display);
-			font-size: clamp(var(--text-lg), 5vw, var(--text-xl));
-			font-weight: 700;
-			letter-spacing: -0.03em;
-			line-height: 1.05;
-			overflow-wrap: anywhere;
-		}
 		
 		
 		
@@ -535,7 +481,6 @@
 		
 		
 		
-		.usage-section { background: var(--surface-muted); }
 		.section-head {
 			display: flex;
 			align-items: center;
@@ -589,7 +534,6 @@
 			border-bottom: var(--rule-thin) solid var(--rule-strong);
 			background: var(--surface);
 		}
-		.usage-context[hidden] { display: none; }
 		.context-track {
 			grid-column: 1 / -1;
 			height: 0.5rem;
@@ -652,10 +596,6 @@
 			grid-template-columns: 5rem minmax(0, 1fr);
 			gap: var(--space-sm);
 		}
-		.tech-row dt {
-			color: var(--ink-faint);
-			font-size: var(--text-sm);
-		}
 		.tech-row dd {
 			min-width: 0;
 			margin: 0;
@@ -685,7 +625,6 @@
 			color: var(--ink-strong);
 			font-size: var(--text-sm);
 		}
-		.model-select:disabled { opacity: 0.55; }
 		.thinking-select { flex-basis: 9rem; }
 		.model-apply {
 			padding: var(--space-2xs) var(--space-sm);
@@ -706,11 +645,6 @@
 		.model-feedback[data-state="ok"] { color: var(--accent-ink); }
 		.model-feedback[data-state="error"] { color: var(--warn-ink); }
 		.model-feedback[data-state="pending"] { color: var(--ink-soft); }
-		.member-control {
-			margin-top: var(--space-md);
-			padding-top: var(--space-sm);
-			border-top: var(--rule-thin) solid var(--rule-strong);
-		}
 		.control-row {
 			display: flex;
 			flex-wrap: wrap;
@@ -749,17 +683,11 @@
 			.member-button[aria-selected="true"]:hover { background: var(--accent-soft); }
 			.member-button:disabled:hover { background: var(--surface-muted); }
 			
-			.summarybar { grid-template-columns: repeat(2, minmax(8rem, 1fr)); }
 			.metric { padding-inline: clamp(var(--space-lg), 3vw, var(--space-xl)); }
-			.member-heading-row {
-				flex-wrap: nowrap;
-				gap: var(--space-lg);
-			}
 			.member-list {
 				grid-template-columns: repeat(2, minmax(0, 1fr));
 				gap: var(--space-xs);
 			}
-			.usage-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 		}
 		@media (min-width: 60rem) {
 			.workbench {
@@ -774,9 +702,6 @@
 				grid-template-columns: minmax(0, 1fr);
 				gap: var(--space-2xs);
 			}
-			.topbar,
-			.workbench { border-inline: var(--rule-thin) solid var(--rule); }
-			.summarybar { border-inline: var(--rule-thin) solid var(--summary-rule); }
 		}
 		@media (min-width: 60rem) {
 			body[data-view="graph"][data-panel="open"] .stage {
@@ -792,7 +717,6 @@
 				border-radius: 8px; background: var(--paper);
 			}
 			body[data-view="graph"][data-panel="open"] .panel-content { height: 100%; }
-			body[data-view="graph"][data-panel="open"] 
 		}
 		@media (prefers-reduced-motion: no-preference) {
 			@keyframes badge-breathe { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.82); } }
@@ -1415,8 +1339,6 @@
 		.panel-close { min-height: 2rem; font-size: var(--text-xs); }
 		.panel-close:active, .model-apply:not(:disabled):active, .control-button:not(:disabled):active { transform: translateY(1px); box-shadow: var(--glass-pressed-shadow); }
 		.member-header { padding: var(--space-md) var(--space-lg) var(--space-lg); border-bottom-color: var(--color-rule); background: var(--color-clear); gap: var(--space-md); }
-		.member-heading h1 { font-size: var(--text-xl); font-weight: 700; line-height: 1.2; }
-		.member-heading { flex-basis: 10rem; }
 
 		.status-badge { font-size: var(--text-xs); border-color: var(--color-clear); }
 		.status-badge-sm { font-size: var(--text-2xs); }
@@ -1431,7 +1353,7 @@
 		.context-fill { border-radius: var(--radius-pill); }
 		.usage-detail { font-size: var(--text-xs); white-space: normal; }
 
-		.model-switch .section-title, .member-control .section-title { margin-bottom: var(--space-sm); font-size: var(--text-sm); }
+		.model-switch .section-title { margin-bottom: var(--space-sm); font-size: var(--text-sm); }
 		.model-select {
 		  min-height: 2.5rem;
 		  padding: var(--space-xs) var(--space-sm);
@@ -1529,7 +1451,6 @@
 		  .connection { font-size: var(--text-2xs); gap: var(--space-2xs); }
 		  .metric-label { font-size: var(--text-2xs); }
 		  .metric-value, #active-count { font-size: var(--text-md); }
-		  .member-heading h1 { font-size: var(--text-lg); }
 		}
 		/* ── 成员详情面板 v2 · 三行头 + 输出 / 设置 ──
 		 * 层次靠明暗差：头部台面抬起、页签压进凹槽、正文下沉、设置卡片再抬回。

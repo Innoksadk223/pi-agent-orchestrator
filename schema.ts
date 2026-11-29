@@ -110,7 +110,10 @@ export const AgentTeamParams = Type.Object(
 		objective: Type.Optional(Prompt),
 		full: Type.Optional(Type.Boolean()),
 		background: Type.Optional(Type.Boolean()),
-		timeout: Type.Optional(Type.Integer({ minimum: 1 })),
+		// wait 的等待上限，单位毫秒；下限与运行时夹取一致，传更小的值在 schema 层直接拒绝。
+		timeout: Type.Optional(
+			Type.Integer({ minimum: 1000, description: "wait: 等待上限，单位毫秒（>= 1000）。" }),
+		),
 		auto: Type.Optional(Type.Boolean()),
 		message: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_POST_TEXT_CHARS })),
 		requestId: Type.Optional(RequestId),

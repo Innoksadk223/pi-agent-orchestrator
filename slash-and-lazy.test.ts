@@ -402,11 +402,11 @@ function stubRuntime() {
 // (1) schema 瘦身：序列化预算与契约都不变
 // ---------------------------------------------------------------------------
 
-test("AgentTeamParams is under 5500 serialized chars with the same fields, requiredness, types and enums", () => {
+test("AgentTeamParams is under 5560 serialized chars with the same fields, requiredness, types and enums", () => {
 	const serialized = JSON.stringify(AgentTeamParams);
 	// 预算随新增的运行时契约上调：verify 的 verdict/fixPrompt、聊天板的 post/read（含 since/limit）；
-	// 其余字段不增不减。
-	assert.ok(serialized.length <= 5500, `AgentTeamParams ${serialized.length} 字符，超过 5500 预算`);
+	// 本轮为 timeout 补单位与下限说明（+56 字符），字段与枚举不增不减。
+	assert.ok(serialized.length <= 5560, `AgentTeamParams ${serialized.length} 字符，超过 5560 预算`);
 	const schema = JSON.parse(serialized);
 	assert.deepEqual(schema.required, ["action"]);
 	assert.deepEqual(Object.keys(schema.properties), [

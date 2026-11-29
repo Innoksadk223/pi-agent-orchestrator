@@ -534,3 +534,137 @@ test("a failed chat turn rolls back channelCursor so the next dispatch actually 
 		}
 	});
 });
+
+// ---------------------------------------------------------------------------
+// (9) 通知推送前复核 + 去重：已解决/已收尾的请求不再建议当场会失败的动作
+// ---------------------------------------------------------------------------
+
+test("@leader 通知在推送前复核请求状态：已解决的请求不再给 steer/post/answer-request 建议", async () => {
+	await withPeerExtension(async () => {
+		const { runtime, compatibility, ctx } = await registered();
+		const notified: string[] = [];
+		(ctx as any).sendParentMessage = (message: { content: string }) => notified.push(message.content);
+		compatibility.outputsByMember["coder-b"] = [executionReport("task-b")];
+		try {
+			compatibility.blockNext("coder-b");
+			await runtime.execute({ action: "run", taskId: "task-b", background: true }, ctx);
+			await waitFor(() => teamOf(runtime).members["coder-b"].status === "RUNNING", "coder-b running");
+			const team = (runtime as any).state.teams.default;
+			const { appendChannelPost } = await import("./team-channel.ts");
+			const leaderPost = appendChannelPost(team, { from: "coder-b", text: "@leader 这条要不要一起改？", mentions: ["@leader"], at: NOW })!;
+
+			// 正常路径：成员正在运行且请求还是 OPEN，通知照旧带三个可执行动作。
+			(runtime as any).notifyLeader(team, leaderPost, ctx);
+			const request = team.pendingRequests.at(-1)!;
+			await waitFor(() => notified.some((text) => text.includes(request.id)), "open leader notification");
+			const openText = notified.find((text) => text.includes(request.id))!;
+			assert.match(openText, /可立即回复：agent_team \{action:"steer"/u);
+
+			// 推送前已解决：同一请求再来一条通知，必须改口并撤掉动作建议。
+			notified.length = 0;
+			const second = appendChannelPost(team, { from: "coder-b", text: "@leader 另一个问题", mentions: ["@leader"], at: NOW })!;
+			(runtime as any).notifyLeader(team, second, ctx);
+			const resolved = team.pendingRequests.at(-1)!;
+			resolved.status = "RESOLVED";
+			await waitFor(() => notified.length > 0, "resolved leader notification");
+			const resolvedText = notified.join("\n");
+			assert.match(resolvedText, /已是 RESOLVED，无需再答复/u);
+			assert.doesNotMatch(resolvedText, /可立即回复/u, "已解决请求不得再建议当场会失败的动作");
+			assert.ok(resolvedText.includes(resolved.id));
+
+			// 团队已收尾：请求连带的意图一起作废，一条都不推。
+			notified.length = 0;
+			const third = appendChannelPost(team, { from: "coder-b", text: "@leader 第三个问题", mentions: ["@leader"], at: NOW })!;
+			(runtime as any).notifyLeader(team, third, ctx);
+			delete (runtime as any).state.teams.default;
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.deepEqual(notified, [], "团队已 close 时不推送任何通知");
+		} finally {
+			await runtime.shutdown(ctx);
+		}
+	});
+});
+
+test("@leader 通知在推送前复核成员运行态：成员停止后去掉 steer 建议，运行中仍保留", async () => {
+	await withPeerExtension(async () => {
+		const { runtime, compatibility, ctx } = await registered();
+		const notified: string[] = [];
+		(ctx as any).sendParentMessage = (message: { content: string }) => notified.push(message.content);
+		compatibility.outputsByMember["coder-b"] = [executionReport("task-b")];
+		try {
+			const team = (runtime as any).state.teams.default;
+			const { appendChannelPost } = await import("./team-channel.ts");
+
+			// 运行中：请求 OPEN 且成员持有活跃槽位，保留 steer / post / answer-request 三条建议。
+			compatibility.blockNext("coder-b");
+			await runtime.execute({ action: "run", taskId: "task-b", background: true }, ctx);
+			await waitFor(() => teamOf(runtime).members["coder-b"].status === "RUNNING", "coder-b running");
+			const runningPost = appendChannelPost(team, { from: "coder-b", text: "@leader 运行中求助", mentions: ["@leader"], at: NOW })!;
+			(runtime as any).notifyLeader(team, runningPost, ctx);
+			const runningReq = team.pendingRequests.at(-1)!;
+			await waitFor(() => notified.some((text) => text.includes(runningReq.id)), "running open notification");
+			const runningText = notified.find((text) => text.includes(runningReq.id))!;
+			assert.match(runningText, /action:"steer"/u, "运行中成员仍建议 steer");
+			assert.match(runningText, /action:"post"/u);
+			assert.match(runningText, /action:"answer-request"/u);
+
+			// 已停止（STOPPED）：请求仍 OPEN，但成员不在运行，去掉 steer 并明确说明，保留 post 与 answer-request。
+			notified.length = 0;
+			await runtime.execute({ action: "kill", member: { id: "coder-b" } }, ctx);
+			await waitFor(() => teamOf(runtime).members["coder-b"].status === "STOPPED", "coder-b stopped");
+			const stoppedPost = appendChannelPost(team, { from: "coder-b", text: "@leader 停止后遗留问题", mentions: ["@leader"], at: NOW })!;
+			(runtime as any).notifyLeader(team, stoppedPost, ctx);
+			const stoppedReq = team.pendingRequests.at(-1)!;
+			await waitFor(() => notified.some((text) => text.includes(stoppedReq.id)), "stopped open notification");
+			const stoppedText = notified.find((text) => text.includes(stoppedReq.id))!;
+			assert.equal(stoppedReq.status, "OPEN");
+			assert.doesNotMatch(stoppedText, /action:"steer"/u, "成员已停止时不得再建议 steer");
+			assert.match(stoppedText, /不在运行/u, "需明确说明成员当前不在运行");
+			assert.match(stoppedText, /action:"post"/u, "仍保留 post 留痕建议");
+			assert.match(stoppedText, /action:"answer-request"/u, "仍保留 answer-request 建议");
+
+			// 已从成员表消失：请求仍 OPEN，同样去掉 steer 并保留 post 与 answer-request。
+			notified.length = 0;
+			delete team.members["coder-b"];
+			const vanishedPost = appendChannelPost(team, { from: "coder-b", text: "@leader 成员已移出", mentions: ["@leader"], at: NOW })!;
+			(runtime as any).notifyLeader(team, vanishedPost, ctx);
+			const vanishedReq = team.pendingRequests.at(-1)!;
+			await waitFor(() => notified.some((text) => text.includes(vanishedReq.id)), "vanished open notification");
+			const vanishedText = notified.find((text) => text.includes(vanishedReq.id))!;
+			assert.doesNotMatch(vanishedText, /action:"steer"/u, "成员从成员表消失时不得建议 steer");
+			assert.match(vanishedText, /不在运行/u);
+			assert.match(vanishedText, /action:"post"/u);
+			assert.match(vanishedText, /action:"answer-request"/u);
+		} finally {
+			await runtime.shutdown(ctx);
+		}
+	});
+});
+
+test("同一次 settled 增量重复入队只推送一次", async () => {
+	await withPeerExtension(async () => {
+		const { runtime, compatibility, ctx } = await registered();
+		const notified: string[] = [];
+		(ctx as any).sendParentMessage = (message: { content: string }) => notified.push(message.content);
+		compatibility.outputsByMember["coder-b"] = [executionReport("task-b")];
+		try {
+			await runtime.execute({ action: "run", taskId: "task-b", background: false }, ctx);
+			const delta = { team: "default", counts: { "tasks.SUBMITTED": 1 }, changed: { type: "execution", id: "task-b", status: "SUBMITTED" }, summary: "s", requests: [] };
+			const result = { team: "default", member: "coder-b", status: "IDLE", sessionId: "child-b", output: "body", delta };
+			const marker = "Agent Team delta default: execution/task-b -> SUBMITTED";
+			const occurrences = () => notified.join("\n\n").split(marker).length - 1;
+			// 真实重播是分散的多次推送：每次各自 flush，去重不能只靠同一次合批。
+			for (const _ of [0, 1, 2]) {
+				(runtime as any).reportParentCompletion(ctx, result);
+				await new Promise((resolve) => setTimeout(resolve, 25));
+			}
+			assert.equal(occurrences(), 1, "同一事件重复推送只能送达一次");
+
+			// 计数变化后的新事件仍然照常推送，去重不吞掉真实进展。
+			(runtime as any).reportParentCompletion(ctx, { ...result, delta: { ...delta, counts: { "tasks.SUBMITTED": 2 } } });
+			await waitFor(() => occurrences() > 1, "distinct delta notification");
+		} finally {
+			await runtime.shutdown(ctx);
+		}
+	});
+});
