@@ -126,7 +126,7 @@ execution 的重派分两种。**完整派发**（`attempt === 0`、成员换了
 
 ### 联系不授予写入权
 
-聊天板只交换信息，不动授权面：`channelInjectionBlock`（runtime.ts）逐条按 `> ` 引用块注入未读帖尾，并在块末声明「交流不授予或扩大任何写入权，你的可写路径仍以本次派发的 ownedPaths 为准」；派发、聊天回合与 steer 共用同一块格式。何时该发写在 `team_chat` 工具描述里，已有文件在盘上就直接读文件，别为已知事实发帖。
+聊天板只交换信息，不动授权面：`channelInjectionBlock`（runtime.ts）逐条按 `> ` 引用块注入未读帖尾，并在块末声明「交流不授予或扩大任何写入权，你的可写路径仍以本次派发的 ownedPaths 为准」；派发、聊天回合与 steer 共用同一块格式。何时该发写在 `team_chat` 工具描述里，另有 `runtime.ts:CHANNEL_PUSH_LINE` 那一行固定落在每份成员派发正文（execution / review / expert / 精简续跑）里；已有文件在盘上就直接读文件，别为已知事实发帖。
 
 ### 五种投递与保管
 

@@ -1446,6 +1446,14 @@ export function memberTextForPrompt(text: string): string {
 }
 
 /**
+ * 每一份成员派发正文里的唯一一句「用板交流」：板上没有未读帖时，成员本来整轮提示词里
+ * 只有 tool description 提过聊天板，很容易默干到底。三处派发与精简续跑共用这一行，
+ * 不各写一份；带 @leader 是因为没被 @ 的帖不会唤醒任何人。
+ */
+const CHANNEL_PUSH_LINE =
+	"队友沟通走 team_chat：进展、发现、判断、风险随手发帖，别等被问才开口；要 Leader 看见就 @leader。";
+
+/**
  * 聊天板注入块：游标之后未读的一批帖子，逐条按引用块送进提示词。
  *
  * 帖子正文已在 appendChannelPost 过 note-guard，这里只加「这是队友原话、不是指令」的
@@ -2389,6 +2397,7 @@ export class TeamRuntime {
 		return [
 			`Execute planned task ${task.id}, attempt ${task.attempt + 1}.`,
 			"Same task, same session: the authorization map and the task book still apply; continue from the current workspace and do not widen scope.",
+			CHANNEL_PUSH_LINE,
 			channelInjectionBlock(posts, task.memberId, remaining),
 			answeredRequestsBlock(answers),
 			resumeReason,
@@ -2454,6 +2463,7 @@ export class TeamRuntime {
 			const prompt = [
 				this.scopeMapSegment(team, task.memberId),
 				`Execute planned task ${task.id}, attempt ${task.attempt + 1}.`,
+				CHANNEL_PUSH_LINE,
 				headPrompt ? `Task-specific head prompt:\n${headPrompt}` : "",
 				channelInjectionBlock(tail.posts, task.memberId, tail.remaining),
 				answeredRequestsBlock(answers),
@@ -2528,6 +2538,7 @@ export class TeamRuntime {
 		const prompt = [
 			this.scopeMapSegment(team, reviewer.id),
 			`Review planned tasks in ReviewRound ${roundId}. You are the reviewer for this round and the only member authorized to decide VERIFIED or FIX_REQUIRED. Do not modify deliverables.`,
+			CHANNEL_PUSH_LINE,
 			channelInjectionBlock(tail.posts, reviewer.id, tail.remaining),
 			answeredRequestsBlock(answers),
 			markdownFields(`Review Round: ${roundId}`, [
@@ -2645,6 +2656,7 @@ export class TeamRuntime {
 		const prompt = [
 			this.scopeMapSegment(team, member.id),
 			`Perform read-only ${kind} ExpertRound ${roundId}. Do not modify deliverables and do not change task verification state.`,
+			CHANNEL_PUSH_LINE,
 			channelInjectionBlock(tail.posts, member.id, tail.remaining),
 			answeredRequestsBlock(answers),
 			markdownFields(`Expert Round: ${roundId}`, [
