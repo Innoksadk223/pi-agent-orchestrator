@@ -1451,7 +1451,7 @@ export function memberTextForPrompt(text: string): string {
  * 不各写一份；带 @leader 是因为没被 @ 的帖不会唤醒任何人。
  */
 const CHANNEL_PUSH_LINE =
-	"队友沟通走 team_chat：进展、发现、判断、风险随手发帖，别等被问才开口；要 Leader 看见就 @leader。";
+	"队友沟通走 team_chat：进展、发现、判断、风险随手发帖，别等被问才开口，协作时主动找队友沟通；要 Leader 看见就 @leader。";
 
 /**
  * 聊天板注入块：游标之后未读的一批帖子，逐条按引用块送进提示词。
