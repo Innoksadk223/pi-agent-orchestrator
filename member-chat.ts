@@ -60,7 +60,7 @@ const ChannelParams = Type.Object(
 );
 
 const TOOL_DESCRIPTION =
-	"在团队共享聊天板上发言、读板、列成员（post/read/members）。板是全队可见的群聊：post 只有正文里的 @成员id 会唤醒对方（@all 只有 Leader 能用），没有 @ 的发言不叫醒任何人；read 用 since 游标接着往后读，limit 默认 20。只有三种情况该发：缺的信息在队友手里、仓库还没有；你的改动会影响队友依赖的契约；卡住需要 Leader 定范围/依赖/验收。已落盘的东西直接 read，不要问。只读回合直接输出答案，不调本工具。";
+	"团队共享聊天板（群聊）：post 发言、read 读板、members 列成员。积极发帖：进展、发现、判断、风险随手同步，别闷头干完才开口。只有正文里的 @成员id 才唤醒对方（@all 只给 Leader）；read 用 since 游标往后读，limit 默认 20。必发的三种：缺的信息在队友手里、仓库还没有；你的改动会影响队友依赖的契约；卡住需要 Leader 定范围/依赖/验收。已落盘的东西直接 read，不要问。只读回合直接输出答案，不调本工具。";
 
 /**
  * 成员侧共享聊天板入口。只在受控 child 中通过显式 `--extension` 加载（`--no-extensions`
