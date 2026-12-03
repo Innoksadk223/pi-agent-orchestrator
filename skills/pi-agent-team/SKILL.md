@@ -84,7 +84,7 @@ plan -> run/parallel READY task -> SUBMITTED
 - `pause {taskId}`：软中断（与 Esc/stop 同一 abort 语义），child/Session/Dashboard 全保留；成员 `INTERRUPTED`、任务 `BLOCKED` 且不重放。`resume` 由 Leader 显式重派**同一目标** attempt+1，且必须给出 `taskId`/`reviewRoundId`/`expertRoundId` 三者之一：执行任务走 `run` 全部 preflight（命中续跑签名时只发增量正文，见「同会话续跑」）；审查/专家只接 `BLOCKED` 的既有轮次，复用原 reviewer/expert 与原 targetTaskIds（专家还复用原 objective）并重新锁为 `AUDITING`。不新建轮次、不重放已接受的提示，非法状态拒绝。
 - `answer-request {requestId, answer}` / `resolve-request {requestId}`：请求 `OPEN` → 答复后 `ANSWERED` → 发起成员下一次显式 dispatch 注入答案后消费为 `RESOLVED`（review/expert 换用新 roundId 也不影响），或显式关闭；已 `RESOLVED` 拒绝重复操作。旧快照丢失状态的请求一律回 `OPEN`。
 - `close {team}`：HUMAN_ACCEPT 后整队收尾。成员走与 `kill` 相同的硬终止（child 会话中止、`STOPPED`、逐成员移出页面），名册与 Session UUID 保留，需要时仍可懒重建；任一本成员仍 `RUNNING` 时拒绝。若除本队外还有其他团队在跑，Dashboard 保持打开并说明原因；否则关闭 Dashboard，页面收到 shutdown 先自关，浏览器不允许时退回显示「已结束」。
-- 团队聊天板（共享频道）：成员 child 内带 `team_chat`（post/read/members），Leader 用 `agent_team` 的 `post` / `read`（运行中成员的实时插话仍走 `steer`，一次性只读短问答走 `consult`）。全队共用一条 append-only 的 `channel`（`#seq` 单调，最多保留最近 240 帖，单帖 ≤ 2000 字符）；发帖里按 `@成员id` 唤醒，未知 id 只当普通文本，`@all` 只有 Leader 能用。被 `@` 到：运行中成员用 `steer` 在安全点注入；`APPROVED/IDLE`、无人为暂停且并发未满时起一轮全工具聊天回合（6 模型回合 / 300 秒，每轮最多 5 帖；不产出信封、不改任务/ownership、不写 `output.md`、不进 `wait`；没发过帖时最后回复作 `kind:"answer"` 帖入板，越界写按该成员任务的 ownedPaths 记警告）；其余留待下次派发按 `channelCursor`（游标，最多注入 12 条引用块）补读。`answer` 帖不再唤醒任何人。`status` 给聊天板计数与正在聊天的成员；失败只发通知，不自动重试。
+- 团队聊天板（共享频道）：成员 child 内带 `team_chat`（post/read/members），Leader 用 `agent_team` 的 `post` / `read`（运行中成员的实时插话仍走 `steer`，一次性只读短问答走 `consult`）。全队共用一条 append-only 的 `channel`（`#seq` 单调，最多保留最近 240 帖，单帖 ≤ 2000 字符）；发帖里按 `@成员id` 唤醒，未知 id 只当普通文本，`@all` 只有 Leader 能用。被 `@` 到：运行中成员用 `steer` 在安全点注入；`APPROVED/IDLE`、无人为暂停且并发未满时起一轮全工具聊天回合（6 模型回合 / 300 秒，每轮最多 5 帖；不产出信封、不改任务/ownership、不写 `output.md`、不进 `wait`；没发过帖时最后回复作 `kind:"answer"` 帖入板，越界写按该成员任务的 ownedPaths 记警告）；其余留待下次派发按 `channelCursor`（游标，最多注入 12 条引用块）补读。`answer` 帖不再唤醒任何人。`status` 给聊天板计数与正在聊天的成员，并固定一行通道状态（`Channel: ready` / `not started yet` / `unavailable - …`）；失败只发通知，不自动重试。
 - `@leader` 上行：任何成员发帖带 `@leader` 即登记一条 `OPEN` 的 `question` 请求（来源绑定当前操作），发一条看板连线，并给主会话一条带 `requestId` 与过 `guardNote` 正文的通知；Leader 可 `steer`、`post` 回板或 `answer-request`。`leader` 是保留名，计划不允许成员取这个名字（大小写不敏感）。v3 旧快照里的 `memberMessages` 会在恢复时迁成 `kind:"answer"` 的帖并删除旧字段。
 - runtime 永不自动调用下一动作。Leader 解释 Reviewer/专家意见并决定下一显式调用；需要自己拍板时用 `verify`。
 
@@ -126,7 +126,7 @@ execution 的重派分两种。**完整派发**（`attempt === 0`、成员换了
 
 ### 联系不授予写入权
 
-聊天板只交换信息，不动授权面：`channelInjectionBlock`（runtime.ts）逐条按 `> ` 引用块注入未读帖尾，并在块末声明「交流不授予或扩大任何写入权，你的可写路径仍以本次派发的 ownedPaths 为准」；派发、聊天回合与 steer 共用同一块格式。何时该发写在 `team_chat` 工具描述里，另有 `runtime.ts:CHANNEL_PUSH_LINE` 那一行固定落在每份成员派发正文（execution / review / expert / 精简续跑）里；已有文件在盘上就直接读文件，别为已知事实发帖。
+聊天板只交换信息，不动授权面：`channelInjectionBlock`（runtime.ts）逐条按 `> ` 引用块注入未读帖尾，并在块末声明「交流不授予或扩大任何写入权，你的可写路径仍以本次派发的 ownedPaths 为准」；派发、聊天回合与 steer 共用同一块格式。何时该发写在 `team_chat` 工具描述里，另有 `runtime.ts:CHANNEL_PUSH_LINE` 那一行落在每份成员派发正文（execution / review / expert / 精简续跑）里，通道已知不可用时省略；已有文件在盘上就直接读文件，别为已知事实发帖。
 
 ### 五种投递与保管
 

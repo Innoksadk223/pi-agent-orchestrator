@@ -2397,7 +2397,7 @@ export class TeamRuntime {
 		return [
 			`Execute planned task ${task.id}, attempt ${task.attempt + 1}.`,
 			"Same task, same session: the authorization map and the task book still apply; continue from the current workspace and do not widen scope.",
-			CHANNEL_PUSH_LINE,
+			this.channelPushLine(),
 			channelInjectionBlock(posts, task.memberId, remaining),
 			answeredRequestsBlock(answers),
 			resumeReason,
@@ -2463,7 +2463,7 @@ export class TeamRuntime {
 			const prompt = [
 				this.scopeMapSegment(team, task.memberId),
 				`Execute planned task ${task.id}, attempt ${task.attempt + 1}.`,
-				CHANNEL_PUSH_LINE,
+				this.channelPushLine(),
 				headPrompt ? `Task-specific head prompt:\n${headPrompt}` : "",
 				channelInjectionBlock(tail.posts, task.memberId, tail.remaining),
 				answeredRequestsBlock(answers),
@@ -2538,7 +2538,7 @@ export class TeamRuntime {
 		const prompt = [
 			this.scopeMapSegment(team, reviewer.id),
 			`Review planned tasks in ReviewRound ${roundId}. You are the reviewer for this round and the only member authorized to decide VERIFIED or FIX_REQUIRED. Do not modify deliverables.`,
-			CHANNEL_PUSH_LINE,
+			this.channelPushLine(),
 			channelInjectionBlock(tail.posts, reviewer.id, tail.remaining),
 			answeredRequestsBlock(answers),
 			markdownFields(`Review Round: ${roundId}`, [
@@ -2656,7 +2656,7 @@ export class TeamRuntime {
 		const prompt = [
 			this.scopeMapSegment(team, member.id),
 			`Perform read-only ${kind} ExpertRound ${roundId}. Do not modify deliverables and do not change task verification state.`,
-			CHANNEL_PUSH_LINE,
+			this.channelPushLine(),
 			channelInjectionBlock(tail.posts, member.id, tail.remaining),
 			answeredRequestsBlock(answers),
 			markdownFields(`Expert Round: ${roundId}`, [
@@ -3048,6 +3048,11 @@ export class TeamRuntime {
 	 * 同一成员重新签发即作废旧令牌。定位不到成员扩展或端口失败时聊天可选地禁用，
 	 * 不阻断成员执行（失败原因保留供 status 查看）。
 	 */
+	/** 通道已知不可用时成员手上没有 team_chat，派发正文就不再叫它发帖。 */
+	private channelPushLine(): string {
+		return this.channelError ? "" : CHANNEL_PUSH_LINE;
+	}
+
 	private async memberChannel(teamId: string, member: MemberState): Promise<MemberChannel | undefined> {
 		const extension = channelExtensionPath();
 		if (!extension) {
@@ -5061,6 +5066,9 @@ export class TeamRuntime {
 			);
 		};
 		try {
+			// 本机聊天板通道：成员进程内的 team_chat 工具靠它工作；拿不到时成员照常跑，
+			// 但手上没有 team_chat。这不能在会话里静默失败，所以 status 无条件报一行通道状态。
+			const channel = await this.memberChannel(member.team, member);
 			handle = await this.compatibility.createMemberClient({
 				...member,
 				// kind 不再限制能力：MCP 对所有成员一视同仁（显式 tools 白名单仍照旧生效）。
@@ -5068,9 +5076,8 @@ export class TeamRuntime {
 				instructions: member.instructions,
 				cwd: ctx.cwd,
 				trusted: ctx.trusted,
-				// 本机聊天板通道：成员进程内的 team_chat 工具靠它工作；
-				// 通道不可用时返回 undefined，成员照常工作，只是不能发言。
-				channel: await this.memberChannel(member.team, member),
+				// 本机聊天板通道：成员进程内的 team_chat 工具靠它工作。
+				channel,
 			});
 			await assertSameBranch();
 			await handle.client.start();
@@ -6018,7 +6025,7 @@ export class TeamRuntime {
 			...(channel
 				? [`Channel: posts=${channel.posts} latest=#${channel.lastSeq}${channel.chatting.length ? ` chatting=${channel.chatting.join(",")}` : ""}`]
 				: []),
-			...(this.channelError ? [this.channelError] : []),
+			...(this.channelError ? [this.channelError] : [this.channelBridge ? "Channel: ready (members have team_chat)" : "Channel: not started yet (starts with the first member run)"]),
 		];
 		if (full && team) {
 			lines.push("Full planned state:", JSON.stringify(team, null, 2));

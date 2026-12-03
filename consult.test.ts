@@ -303,6 +303,8 @@ test("consult dispatches a one-line read-only Q&A to any planned member and leav
 		{ type: "expert", id: "consult-1", memberId: "reviewer", status: "RUNNING" },
 	);
 	assert.match(status.content[0].text, /Current expert\/consult-1: RUNNING member=reviewer/u);
+	// 通道状态无条件入 status：成员手上有没有 team_chat 只能看这一行。
+	assert.match(status.content[0].text, /^Channel: /mu, "status 要无条件报一行通道状态");
 	assert.equal(status.details.summary?.taskCounts.READY, 1, "consult 不消耗任务，task-a 仍是 READY");
 
 	compatibility.client("reviewer").completeIdle();
