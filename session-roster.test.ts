@@ -7,6 +7,7 @@ import {
 	SCOPE_CLOSE,
 	SCOPE_NOTICE,
 	SCOPE_OPEN,
+	TASK_BRIEF_CHARS,
 	scopeMapBlock,
 	type ScopeMember,
 	type ScopeMemberSource,
@@ -92,6 +93,25 @@ test("scopeMapBlock unions owned paths across a member's tasks and writes none w
 		"- reviewer: rev",
 		SCOPE_NOTICE,
 	]);
+});
+
+test("scopeMapBlock appends one task line per member: the most active task, objective first line, truncated", () => {
+	const long = "长".repeat(TASK_BRIEF_CHARS + 5);
+	const tasks = {
+		t1: { id: "t1", memberId: "beta", status: "VERIFIED", packet: { ownedPaths: [], objective: "旧任务" } },
+		t2: { id: "t2", memberId: "beta", status: "RUNNING", packet: { ownedPaths: ["src/b"], objective: "核对设定冲突\n第二行不进地图" } },
+		t3: { id: "t3", memberId: "gamma", status: "CANCELED", packet: { ownedPaths: [], objective: "已取消" } },
+		t4: { id: "t4", memberId: "delta", status: "PENDING", packet: { ownedPaths: [], objective: long } },
+	} as unknown as Record<string, AuthorityTask>;
+	const block = scopeMapBlock({
+		members: members({ id: "alpha" }, { id: "beta" }, { id: "delta" }, { id: "gamma" }),
+		tasks,
+		selfId: "alpha",
+	});
+	const lines = block.split("\n");
+	assert.equal(lines[1], "- beta — coder · worker — owns: src/b — 任务 t2 [RUNNING]: 核对设定冲突", "正在做的优先，只取目标首行");
+	assert.equal(lines[2], `- delta — coder · worker — owns: none — 任务 t4 [PENDING]: ${"长".repeat(TASK_BRIEF_CHARS)}…`, "超长目标按码点截断");
+	assert.equal(lines[3], "- gamma — coder · worker — owns: none", "只有已取消任务时不写任务");
 });
 
 test("scopeMapBlock excludes the reader and stopped members", () => {

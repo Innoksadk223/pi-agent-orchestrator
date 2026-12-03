@@ -333,6 +333,59 @@ test("a running member receives the post through steer and the injected id is at
 	});
 });
 
+test("a chat-turn answer is steered back to the asker while the asker is still working", async () => {
+	await withPeerExtension(async () => {
+		const { runtime, compatibility, ctx } = await registered();
+		compatibility.outputsByMember["coder-a"] = [executionReport("task-a"), "空输入的用例在 src/a/validate.test.ts"];
+		compatibility.outputsByMember["coder-b"] = [executionReport("task-b")];
+		try {
+			await runtime.execute({ action: "run", taskId: "task-a", background: false }, ctx);
+			compatibility.blockNext("coder-b");
+			await runtime.execute({ action: "run", taskId: "task-b", background: true }, ctx);
+			await waitFor(() => teamOf(runtime).members["coder-b"].status === "RUNNING", "coder-b running");
+
+			const sent = await post(peerOf(compatibility, "coder-b"), { action: "post", text: "@coder-a 空输入的用例在哪？" });
+			assert.match(sent.body.text, /coder-a: 空闲，已起一轮聊天回合/u);
+			await waitFor(() => channelOf(runtime).length === 2, "answer post");
+			assert.equal(channelOf(runtime)[1].kind, "answer");
+
+			// 提问者还在干活：答复直接注入它的当前回合，不用 Leader 转交。
+			await waitFor(
+				() => (compatibility.client("coder-b").steerCalls.at(-1) ?? "").includes("空输入的用例在 src/a/validate.test.ts"),
+				"answer steered back to coder-b",
+			);
+			assert.equal(teamOf(runtime).members["coder-b"].channelCursor, channelOf(runtime)[1].seq, "回传即算已读");
+			compatibility.client("coder-b").completeIdle();
+			await waitFor(() => teamOf(runtime).members["coder-b"].status !== "RUNNING", "coder-b settled");
+		} finally {
+			await runtime.shutdown(ctx);
+		}
+	});
+});
+
+test("a chat-turn answer never starts a chat turn for an idle asker", async () => {
+	await withPeerExtension(async () => {
+		const { runtime, compatibility, ctx } = await registered();
+		compatibility.outputsByMember["coder-a"] = [executionReport("task-a"), "在 src/a/validate.test.ts"];
+		compatibility.outputsByMember["coder-b"] = [executionReport("task-b")];
+		try {
+			await runtime.execute({ action: "run", taskId: "task-a", background: false }, ctx);
+			await runtime.execute({ action: "run", taskId: "task-b", background: false }, ctx);
+			const promptsBefore = compatibility.client("coder-b").promptCalls.length;
+
+			await post(peerOf(compatibility, "coder-b"), { action: "post", text: "@coder-a 用例在哪？" });
+			await waitFor(() => channelOf(runtime).length === 2, "answer post");
+			await new Promise((resolve) => setTimeout(resolve, 50));
+
+			// 空闲的提问者只在下次派发时按游标补读：不起回合、不 steer，一问一答不会互相点火。
+			assert.equal(compatibility.client("coder-b").promptCalls.length, promptsBefore, "没有为提问者新起聊天回合");
+			assert.equal(compatibility.client("coder-b").steerCalls.length, 0, "空闲时不 steer");
+		} finally {
+			await runtime.shutdown(ctx);
+		}
+	});
+});
+
 test("an answer post wakes nobody, even when it mentions someone", async () => {
 	const { runtime, compatibility, ctx } = await registered();
 	compatibility.outputsByMember["coder-a"] = [executionReport("task-a")];

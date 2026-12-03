@@ -2265,12 +2265,13 @@ test("planned TaskPacket is minimal and Coder cannot self-verify", async () => {
 	assert.match(prompt, /\*\*Owned paths\*\*/u);
 	assert.match(prompt, /\*\*Dependencies\*\*/u);
 	assert.doesNotMatch(prompt, /Global acceptance marker/u);
-	assert.doesNotMatch(prompt, /Implement task B objective/u);
-	// 授权地图按设计列出其他成员的 id/kind/role 与可写路径，所以「不含其他成员名字」不再是正确断言；
-	// 真正要防的是其他成员的任务目标与全局验收标记泄进本次派发。
+	// 授权地图按设计列出其他成员的 id/kind/role、可写路径与一句话任务（目标首行，截断），
+	// 好让成员知道该 @ 谁；真正要防的是其他成员的完整任务书与全局验收标记泄进本次派发。
 	assert.match(prompt, /\[TEAM SCOPE\]/u);
-	assert.match(prompt, /- coder-b — coder · Coder B/u);
-	assert.doesNotMatch(prompt, /Implement task B objective|B is complete\./u);
+	assert.match(prompt, /- coder-b — coder · Coder B — owns: src\/b — 任务 task-b \[PENDING\]: Implement task B objective\./u);
+	const outsideMap = prompt.slice(prompt.indexOf("[/TEAM SCOPE]"));
+	assert.doesNotMatch(outsideMap, /Implement task B objective/u);
+	assert.doesNotMatch(prompt, /B is complete\./u);
 	assert.equal(result.details.results?.[0].delta?.changed.status, "SUBMITTED");
 	assert.equal(runtime.getState().teams.default.executionTasks["task-a"].status, "SUBMITTED");
 	await assert.rejects(runtime.execute({ action: "run", taskId: "task-a" }, ctx), /cannot start from SUBMITTED/u);

@@ -84,7 +84,39 @@ function clampCap(cap: number): number {
 function memberLine(member: ScopeMember, tasks: TaskSource): string {
 	const owns = authorityPaths(tasks, member.id);
 	const ownsText = owns.length > 0 ? owns.map(pathText).join(", ") : "none";
-	return `- ${oneLine(member.id)} — ${oneLine(member.kind) || "member"} · ${oneLine(member.role) || "role unset"} — owns: ${ownsText}`;
+	return `- ${oneLine(member.id)} — ${oneLine(member.kind) || "member"} · ${oneLine(member.role) || "role unset"} — owns: ${ownsText}${taskText(member.id, tasks)}`;
+}
+
+/** 一句话任务描述所需的任务字段；runtime 的 ExecutionTask 结构上即可满足。 */
+interface TaskBrief {
+	id?: string;
+	memberId: string;
+	status?: string;
+	packet?: { objective?: string };
+}
+
+/** 选哪条任务代表「这个成员在做什么」：正在做的优先，其次待修/待审，再次待开工，最后是已完成。 */
+const TASK_PRIORITY = ["RUNNING", "FIX_REQUIRED", "BLOCKED", "REPORT_INVALID", "AUDITING", "SUBMITTED", "READY", "PENDING", "VERIFIED"];
+/** 目标只取首行并截到这个码点数：让队友知道该 @ 谁就够，完整任务书不进别人的地图。 */
+export const TASK_BRIEF_CHARS = 60;
+
+function taskText(memberId: string, tasks: TaskSource): string {
+	const list = (Array.isArray(tasks) ? [...tasks] : Object.keys(tasks).sort().map((key) => (tasks as Record<string, unknown>)[key])) as TaskBrief[];
+	let best: TaskBrief | undefined;
+	let bestRank = TASK_PRIORITY.length;
+	for (const task of list) {
+		if (!task || task.memberId !== memberId || typeof task.status !== "string") continue;
+		const rank = TASK_PRIORITY.indexOf(task.status);
+		if (rank >= 0 && rank < bestRank) {
+			best = task;
+			bestRank = rank;
+		}
+	}
+	if (!best) return "";
+	const firstLine = oneLine((best.packet?.objective ?? "").split(/\r?\n/u).find((line) => line.trim()) ?? "");
+	const points = [...firstLine];
+	const objective = points.length > TASK_BRIEF_CHARS ? `${points.slice(0, TASK_BRIEF_CHARS).join("")}…` : firstLine;
+	return ` — 任务 ${oneLine(best.id) || "?"} [${best.status}]${objective ? `: ${objective}` : ""}`;
 }
 
 /** 地图末行的缺省终裁者：没有指定 reviewer 时由主 Agent（Leader）直接判定。 */

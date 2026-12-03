@@ -1493,7 +1493,7 @@ function chatTurnPrompt(
 		"这是交流，不是派发：不要输出报告信封，不要改任务状态/attempt/ownership，也不要写 output.md。",
 		`需要全队知道的事用 team_chat action=post 发到板上（正文里的 @成员id 会唤醒对方，@all 只有 Leader 能用）；本轮最多 ${MAX_POSTS_PER_TURN} 帖。`,
 		channelInjectionBlock(posts, selfId, remaining),
-		"如果本轮没有要发的帖，你的最后一段回复会作为一条 answer 帖入板。",
+		"如果本轮没有要发的帖，你的最后一段回复会作为一条 answer 帖入板；提问的队友还在干活时会直接收到。",
 	].filter(Boolean).join("\n\n");
 }
 
@@ -3211,6 +3211,8 @@ export class TeamRuntime {
 		post: ChannelPost,
 		memberId: string,
 		ctx: RuntimeContext,
+		// 只用 steer 送给正在干活的人，不起聊天回合：答复回传用它，一问一答不会互相点火。
+		steerOnly = false,
 	): Promise<string> {
 		// 投递是异步点：跨分支后旧分支既不能写归因账、不能推游标，也不能启动新回合。
 		const branchEpoch = this.branchEpoch;
@@ -3239,7 +3241,7 @@ export class TeamRuntime {
 			}
 		}
 		if (branchEpoch !== this.branchEpoch) return "queued";
-		if (this.chatEligible(team, receiver, key) && this.active.size < MAX_CONCURRENCY) {
+		if (!steerOnly && this.chatEligible(team, receiver, key) && this.active.size < MAX_CONCURRENCY) {
 			void this.runChatTurn(team.id, receiver, post, ctx);
 			this.publishPostCommunication(team, post, memberId, "chat-started");
 			return "chat-started";
@@ -3504,6 +3506,7 @@ export class TeamRuntime {
 					ctx,
 					teamId,
 					member,
+					trigger.from,
 					chatTurn,
 					startSeq,
 					previousCursor,
@@ -3530,6 +3533,8 @@ export class TeamRuntime {
 		ctx: RuntimeContext,
 		teamId: string,
 		member: MemberState,
+		// 触发本回合的发帖人：答复要送回给它。
+		askerId: string,
 		chatTurn: string,
 		startSeq: number,
 		previousCursor: number,
@@ -3547,10 +3552,10 @@ export class TeamRuntime {
 		if (!team) return;
 		const posted = (team.channel ?? []).some((post) => post.from === member.id && post.seq > startSeq);
 		if (!posted && answer) {
-			appendChannelPost(team, {
+			const answerPost = appendChannelPost(team, {
 				from: member.id,
 				text: answer,
-				// 提及只作为记录与渲染：answer 帖不唤醒任何人（唤醒只由 post 触发）。
+				// 提及只作为记录与渲染：answer 帖不起聊天回合，只回传给还在干活的提问者（见下）。
 				mentions: parseMentions(answer, this.plannedMemberIds(team), false),
 				at: this.now(),
 				kind: "answer",
@@ -3558,6 +3563,11 @@ export class TeamRuntime {
 				usage,
 			});
 			this.syncDashboardChannel(team);
+			// 答复回传：提问的队友还在干活就直接送进它的当前回合；空闲则留待下次派发按游标补读。
+			// 只走 steer、不起聊天回合，所以不会触发新的一轮问答。Leader 提问时照旧自己 read。
+			if (answerPost && askerId !== CHANNEL_LEADER && askerId !== member.id && team.members[askerId]) {
+				await this.deliverChannelPost(team, answerPost, askerId, ctx, true);
+			}
 		}
 		// 没发帖也没拿到回答的失败/中断回合：若游标仅推进到本回合的 tail.seq，退回开始前水位以便下次派发补读。
 		if (!posted && !answer && (failure || interrupted) && advancedSeq !== undefined && member.channelCursor === advancedSeq) {
