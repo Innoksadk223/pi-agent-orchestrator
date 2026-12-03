@@ -79,11 +79,25 @@ export interface RpcClientLike {
 export interface ClientOptions {
 	cliPath: string;
 	cwd: string;
-	env?: Record<string, string>;
+	env?: Record<string, string | undefined>;
 	provider?: string;
 	model?: string;
 	args?: string[];
 }
+
+/**
+ * Alma 从进程环境里的 HC_TERMINAL_ID / HERDR_PANE_ID 判断它属于哪个 herdr 窗格，再用
+ * 该进程的启动时间与 --session-id 给窗格绑定 pi 会话。成员和 doctor 都是主 Pi 的 RPC
+ * 子进程，会继承这两个变量，被当成窗格自己跑的 pi，界面于是跳到成员对话。启动前抹掉：
+ * 值为 undefined 的键会被 spawn 丢弃，变量在子进程里不存在。
+ */
+const PANE_IDENTITY_OFF: Record<string, undefined> = {
+	HC_TERMINAL_ID: undefined,
+	HC_TERMINAL_SOCKET: undefined,
+	HC_SESSION: undefined,
+	HERDR_ENV: undefined,
+	HERDR_PANE_ID: undefined,
+};
 
 /**
  * 成员聊天板通道：父进程本机入口 + 该成员专属临时令牌 + 成员扩展的绝对路径。
@@ -334,7 +348,7 @@ export class PiCompatibilityAdapter {
 		let first: RpcClientLike | undefined;
 		let second: RpcClientLike | undefined;
 		try {
-			first = this.factory({ cliPath: preflight.cliPath, cwd, args });
+			first = this.factory({ cliPath: preflight.cliPath, cwd, args, env: PANE_IDENTITY_OFF });
 			await first.start();
 			const firstState = await first.getState();
 			if (firstState.sessionId !== sessionId) {
@@ -344,7 +358,7 @@ export class PiCompatibilityAdapter {
 			await first.stop();
 			first = undefined;
 
-			second = this.factory({ cliPath: preflight.cliPath, cwd, args });
+			second = this.factory({ cliPath: preflight.cliPath, cwd, args, env: PANE_IDENTITY_OFF });
 			await second.start();
 			const restored = await second.getState();
 			if (restored.sessionId !== sessionId || restored.sessionName !== sessionName) {
@@ -426,6 +440,7 @@ export class PiCompatibilityAdapter {
 				cliPath,
 				cwd: member.cwd,
 				env: {
+					...PANE_IDENTITY_OFF,
 					PI_AGENT_TEAM_MEMBER: "1",
 					...(member.channel
 						? {

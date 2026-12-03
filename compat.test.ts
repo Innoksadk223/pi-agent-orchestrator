@@ -243,3 +243,31 @@ test("createMemberClient omits mcp__* when builtin:mcp is skipped", async () => 
 		{ tools: ["read", "bash"] },
 	);
 });
+
+test("member children do not inherit the herdr pane identity", async () => {
+	// Alma 靠这两个变量把进程认成窗格程序，再拿会话 id 覆盖窗格绑定；子进程不该带着它们。
+	process.env.HC_TERMINAL_ID = "hc:t99";
+	process.env.HERDR_PANE_ID = "hc:t99";
+	try {
+		let env: Record<string, string | undefined> | undefined;
+		const adapter = new PiCompatibilityAdapter({
+			version: "1.4.0",
+			cliPath: "/fake/pi",
+			capabilityOptions: NO_CAPABILITIES,
+			factory: (options) => {
+				env = options.env;
+				return fakeClient();
+			},
+			listSessions: async () => [],
+		});
+		const handle = await adapter.createMemberClient({ ...BASE_MEMBER, sessionId: "pane-off" });
+		// RpcClient 会用 {...process.env, ...env} 拼子进程环境；undefined 的键不会传给子进程。
+		assert.equal(env?.HC_TERMINAL_ID, undefined);
+		assert.equal(env?.HERDR_PANE_ID, undefined);
+		assert.equal(env?.PI_AGENT_TEAM_MEMBER, "1");
+		await handle.cleanupPrompt();
+	} finally {
+		delete process.env.HC_TERMINAL_ID;
+		delete process.env.HERDR_PANE_ID;
+	}
+});
