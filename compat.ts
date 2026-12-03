@@ -310,21 +310,12 @@ export class PiCompatibilityAdapter {
 			};
 		};
 		const seed = SessionManager.create(cwd, sessionDir, { id: sessionId });
+		// 种子只能是 user 消息：assistant 消息自带 provider/model，恢复时 pi 还原不出这个假模型，
+		// 就往 stderr 打 "Could not restore model ..."，RpcClient 再把子进程 stderr 原样写进主 Pi
+		// 终端（糊在输入框上）。doctor 只验会话 id/名称的恢复，不需要模型。
 		seed.appendMessage({
-			role: "assistant",
+			role: "user",
 			content: [{ type: "text", text: "Temporary no-LLM compatibility marker." }],
-			api: "openai-responses",
-			provider: "pi-agent-team-doctor",
-			model: "no-llm",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
 			timestamp: Date.now(),
 		});
 		seed.appendSessionInfo("pi-agent-team-doctor-seed");
