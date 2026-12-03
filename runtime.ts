@@ -1449,7 +1449,7 @@ export function memberTextForPrompt(text: string): string {
  * 明确交活只走 <report>、不发交活帖，聊天板用于队友协作，只有卡住需要 Leader 拍板时才 @leader。
  */
 const CHANNEL_PUSH_LINE =
-	"交活只写进 <report>，不在聊天板发交活帖；聊天板用来和队友协作，要谁回应就 @成员id；只有卡住、需要 Leader 拍板时才 @leader。执行途中照常用板：需要队友的信息或确认、或你的改动会牵动队友，就当场 team_chat action=post 并 @他——对方在干活时这条 @ 会立刻送到，空闲时会起一轮聊天回合。";
+	"交活只写进 <report>，不在聊天板发交活帖；聊天板用来和队友协作，要谁回应就 @成员id；只有卡住、需要 Leader 拍板时才 @leader。执行途中照常用板、主动 @：需要队友的信息或确认、或你的改动会牵动队友，就当场 team_chat action=post 并 @他，不等对方来问——对方在干活时这条 @ 会立刻送到，空闲时会起一轮聊天回合。";
 
 /**
  * 聊天板注入块：游标之后未读的一批帖子，逐条按引用块送进提示词。
