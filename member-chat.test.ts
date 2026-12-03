@@ -140,7 +140,7 @@ test("member chat registers nothing without a channel and blocks mutations durin
 			assert.ok(description.length <= 240, `描述不超过 240 字符：${description.length}`);
 			assert.ok(description.includes("群聊"), "描述要写成群聊语义");
 			assert.ok(description.includes("@成员id"), "描述要说明 @ 才唤醒人");
-			assert.ok(description.includes("积极发帖") && description.includes("必发的三种") && description.includes("已落盘的东西直接 read"));
+			assert.ok(description.includes("交活只写进 <report>") && description.includes("必发的三种") && description.includes("已落盘的东西直接 read"));
 			for (const removed of ["私信", "收件人", "replyTo", "inbox"]) {
 				assert.ok(!description.includes(removed), `描述里不该再有一对一措辞：${removed}`);
 			}

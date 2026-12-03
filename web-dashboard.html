@@ -2390,6 +2390,7 @@
 						const renderMarkdown = (text) => {
 				const root = document.createElement("div");
 				let pre = null;
+				let reportPre = null;
 				let list = null;
 				let quote = null;
 				let para = null;
@@ -2400,6 +2401,11 @@
 					}
 				};
 				for (const line of text.split("\n")) {
+					if (reportPre) {
+						reportPre.lastChild.append(document.createTextNode("\n" + line));
+						if (/^<\/report>$/iu.test(line.trim())) reportPre = null;
+						continue;
+					}
 					// 任意以 ``` 开头的行都算围栏：信息串可能带路径或冒号（```ts:src/a.ts），
 					// 不能要求它只由 \w 组成，否则闭合围栏会被当成新的开围栏、吞掉后文。
 					const fence = /^```(.*)$/.exec(line);
@@ -2429,6 +2435,20 @@
 						flushPara();
 						list = null;
 						quote = null;
+						continue;
+					}
+					if (/^<report>$/iu.test(trimmed) || /^<report>[\s\S]*<\/report>$/iu.test(trimmed)) {
+						flushPara();
+						list = null;
+						quote = null;
+						const blockPre = document.createElement("pre");
+						blockPre.dataset.lang = "report";
+						const blockCode = document.createElement("code");
+						blockCode.className = "lang-report";
+						blockCode.textContent = line;
+						blockPre.append(blockCode);
+						root.append(blockPre);
+						if (!/<\/report>$/iu.test(trimmed)) reportPre = blockPre;
 						continue;
 					}
 					const heading = /^(#{1,4})\s+(.*)$/.exec(trimmed);

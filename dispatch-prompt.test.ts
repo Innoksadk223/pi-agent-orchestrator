@@ -456,12 +456,11 @@ test("a same-session FIX_REQUIRED attempt resumes with a compact delta instead o
 	// 续跑不再重述长文，但零正文/3 行上限/禁止复述三条语义不能丢。
 	assert.match(compact, /a clean round adds no body\b/u, "续跑同样要求常规轮次零正文");
 	assert.match(compact, /up to 3 short lines/u, "续跑保留异常最多 3 行");
-	assert.match(compact, /never repeats them/u, "续跑同样禁止 summary 与正文互相复述");
+	assert.match(compact, /never repeating them/u, "续跑同样禁止 summary 与正文互相复述");
 	assert.equal(compact.includes("the body stays for humans"), false, "续跑不得再鼓励写正文");
-	assert.ok(
-		compact.trimEnd().endsWith('{"agent_team_report":{"type":"execution","taskId":"task-x","status":"SUBMITTED","summary":"...","evidence":["path:line"],"requests":[]}}'),
-		"续跑仍以同一份权威外壳收尾",
-	);
+	assert.equal(compact.includes("agent_team_report"), false, "续跑不再包含旧 JSON 外壳");
+	assert.ok(compact.trimEnd().endsWith("</report>"), "续跑仍以 <report> 块模板收尾");
+	assert.match(compact, /<report>\nstatus: SUBMITTED\nsummary:/u);
 
 	const team = runtime.getState().teams.default;
 	assert.equal(team.members.solo.channelCursor, 1, "被接受的派发才推进聊天板游标");
@@ -592,27 +591,36 @@ test("all three report envelopes carry the summary rule and keep the existing ev
 		expert: compatibility.client("debugger").promptCalls[0]!,
 	};
 	for (const [kind, prompt] of Object.entries(prompts)) {
-		// 常规完成零正文，仅异常时最多 3 行短要点；summary 与正文互不复述。
+		// 常规完成零正文，仅异常时最多 3 行短句；summary 与正文互不复述。
 		assert.match(prompt, /A clean round writes no body/u, `${kind} 缺常规轮次零正文要求`);
-		assert.match(prompt, /at most 3 short bullet lines above the envelope/u, `${kind} 缺异常时最多 3 行要求`);
+		assert.match(prompt, /at most 3 short lines above the block/u, `${kind} 缺异常时最多 3 行要求`);
 		assert.match(prompt, /an assumption the Leader should know, or human action being needed/u, `${kind} 缺异常三条件`);
-		assert.match(prompt, /never repeats those lines/u, `${kind} 缺禁止 summary 与正文互相复述`);
+		assert.match(prompt, /never repeating those lines/u, `${kind} 缺禁止 summary 与正文互相复述`);
 		assert.equal(prompt.includes("the body stays for humans"), false, `${kind} 不得再鼓励写正文`);
-		// 既有 evidence/requests/围栏规则一条都不能丢。
-		assert.match(prompt, /no code fences anywhere/u, `${kind} 不得丢掉无代码围栏约束`);
-		assert.match(prompt, /path:line references/u);
-		assert.match(prompt, /at most 40 items/u, `${kind} 不得丢掉 evidence≤40`);
-		assert.match(prompt, /at most 10 items/u, `${kind} 不得丢掉 requests≤10`);
-		// 外壳字段名与根键保持不变。
-		assert.ok(prompt.includes(`"type":"${kind}"`), `${kind} 外壳的 type 字段名不得变`);
-		assert.ok(prompt.includes('"summary":"..."'), `${kind} 外壳的 summary 字段名不得变`);
-		assert.ok(prompt.includes('"evidence":'), `${kind} 外壳的 evidence 字段名不得变`);
-		assert.ok(prompt.includes('"requests":'), `${kind} 外壳的 requests 字段名不得变`);
+		// 只教 <report> 块，不再出现旧 JSON 外壳。
+		assert.equal(prompt.includes("agent_team_report"), false, `${kind} 不得再出现旧 JSON 外壳`);
+		assert.match(prompt, /<report>[\s\S]*<\/report>$/u, `${kind} 必须以 <report> 块模板收尾`);
+		assert.match(prompt, /summary:/u, `${kind} 模板需含 summary 行`);
+		assert.match(prompt, /evidence lines \(optional, path:line\)/u, `${kind} 需说明 evidence 选填且为 path:line`);
+		assert.match(prompt, /request lines \(optional/u, `${kind} 需说明 request 选填`);
+		// 聊天板引导（若通道可用）：不再出现旧的随手 @leader 文案。
+		assert.equal(prompt.includes("要 Leader 看见就 @leader"), false, `${kind} 不得再出现旧的随手 @leader 文案`);
+		assert.equal(prompt.includes("积极使用群聊"), false, `${kind} 不得再出现旧的积极使用群聊文案`);
 	}
-	// decisions 只属于 review，规则不变。
-	assert.match(prompts.review, /"decisions":/u);
-	assert.doesNotMatch(prompts.execution, /"decisions":/u);
-	assert.doesNotMatch(prompts.expert, /"decisions":/u);
+	// 首轮派发时通道尚未报错，必定包含新版聊天板引导（worktree 含中文路径时后续轮次因 channelExtensionPath 编码失败会省略 CHANNEL_PUSH_LINE）。
+	assert.match(prompts.execution, /交活只写进 <report>，不在聊天板发交活帖/u);
+	assert.match(prompts.execution, /只有卡住、需要 Leader 拍板时才 @leader/u);
+	// status 只属于 execution，verdict/<fix> 只属于 review；execution/expert 模板不放 request 示例行，避免小模型照抄成假请求。
+	assert.match(prompts.execution, /^status: SUBMITTED$/mu);
+	assert.match(prompts.execution, /^evidence: 小说\/x\/运行\/ch010\.draft\.md:1$/mu);
+	assert.doesNotMatch(prompts.execution, /^request:/mu);
+	assert.doesNotMatch(prompts.expert, /^status:/mu);
+	assert.match(prompts.expert, /^evidence: 小说\/x\/运行\/ch010\.draft\.md:1$/mu);
+	assert.doesNotMatch(prompts.expert, /^request:/mu);
+	assert.match(prompts.review, /^verdict: pipe VERIFIED$/mu);
+	assert.match(prompts.review, /<fix docs>[\s\S]*<\/fix>/u);
+	assert.doesNotMatch(prompts.execution, /^verdict:/mu);
+	assert.doesNotMatch(prompts.expert, /^verdict:/mu);
 });
 
 // ---------------------------------------------------------------------------

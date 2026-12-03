@@ -15,7 +15,7 @@ description: Use when the main Pi needs persistent multi-agent execution for a c
 | --- | --- |
 | PLAN / USER_GATE | 本文 + `references/shared-plan-template.md` |
 | DISPATCH / FIX | 本文“手动循环”与 TeamState compact status |
-| AUDIT / VERIFY / EXPERT | 当前 TaskPacket、目标摘要/证据和对应 JSON contract |
+| AUDIT / VERIFY / EXPERT | 当前 TaskPacket、目标摘要/证据和对应汇报块字段 |
 | 恢复 / 交付 | `status`；确有必要才 `status full:true`；按需 handoff/output |
 
 不要要求成员读取无关共享文件或完整历史正文。
@@ -29,7 +29,7 @@ description: Use when the main Pi needs persistent multi-agent execution for a c
 - **每个成员的 `instructions` 必须是一份专门的专业角色书**，禁止一句话敷衍。写清五要素：职责与专长、边界（不碰什么/不决策什么）、行事风格、输出要求、与其他成员的协作关系；用用户的语言书写；
 - **先复用、后新增**：名册只增不减。注册或修订前先判断已有成员的 `kind`、角色书与权限边界能否覆盖新工作——能覆盖就把新的 ExecutionTask 派给既有成员，不要新建。只有现有成员的专业方向、边界或独立性确实不匹配（例如需要另一个技术领域，或需要一份全新的独立评审来源）才新增成员：每次新增都多一个 session、一份角色书和一次 USER_GATE，且永远无法删减。
 - `instructions` 经 `--append-system-prompt` 原样注入成员进程，是该成员唯一的人格来源；可选 `headPrompt` 用于长期人设/方法补充，成员可选 `tailPrompt` 用于长期收尾检查；修订已建会话成员的 instructions 会被旧历史压制，需换替补才干净生效（见 Settled JSON Contract 节末）；
-- ExecutionTask 可选 `headPrompt`/`tailPrompt` 作为当前任务的一次性追加提示词。组装顺序为成员默认提示词、任务 headPrompt、当前 TaskPacket、成员 tailPrompt、任务 tailPrompt、Runtime 强制报告协议；用户提示词不能覆盖权限边界或最终 JSON envelope；
+- ExecutionTask 可选 `headPrompt`/`tailPrompt` 作为当前任务的一次性追加提示词。组装顺序为成员默认提示词、任务 headPrompt、当前 TaskPacket、成员 tailPrompt、任务 tailPrompt、Runtime 强制报告协议；用户提示词不能覆盖权限边界或最终 `<report>` 汇报块；
 - `reviewerId` **可选**：省略时 Leader 是唯一终裁者，用 `verify` 直接判定；显式给出时必须指向名册中已存在的成员，`review` 轮次保持原语义（不再要求该成员 `kind` 必为 `reviewer`）；
 - 计划载荷中面向用户的业务文本（role、instructions、objective、constraints、acceptance 等）一律用简体中文书写，便于用户审阅确认门；runtime 结构标签（Team/Roster/Tasks/depends/acceptance）保持英文不动。
 - 每个 action 都有独立的严格参数形状：`run` 只传 `taskId`，`parallel` 只传 `taskIds`，`review` 传 `reviewRoundId` 与 `taskIds`，`verify` 传 `taskId`、`verdict` 与可选的 `fixPrompt`，`expert` 传 `expertRoundId`、`expertId`、`taskIds`、`objective`；不要使用一个包含所有可选字段的扁平 payload；
@@ -85,7 +85,7 @@ plan -> run/parallel READY task -> SUBMITTED
 - `answer-request {requestId, answer}` / `resolve-request {requestId}`：请求 `OPEN` → 答复后 `ANSWERED` → 发起成员下一次显式 dispatch 注入答案后消费为 `RESOLVED`（review/expert 换用新 roundId 也不影响），或显式关闭；已 `RESOLVED` 拒绝重复操作。旧快照丢失状态的请求一律回 `OPEN`。
 - `close {team}`：HUMAN_ACCEPT 后整队收尾。成员走与 `kill` 相同的硬终止（child 会话中止、`STOPPED`、逐成员移出页面），名册与 Session UUID 保留，需要时仍可懒重建；任一本成员仍 `RUNNING` 时拒绝。若除本队外还有其他团队在跑，Dashboard 保持打开并说明原因；否则关闭 Dashboard，页面收到 shutdown 先自关，浏览器不允许时退回显示「已结束」。
 - 团队聊天板（共享频道）：成员 child 内带 `team_chat`（post/read/members），Leader 用 `agent_team` 的 `post` / `read`（运行中成员的实时插话仍走 `steer`，一次性只读短问答走 `consult`）。全队共用一条 append-only 的 `channel`（`#seq` 单调，最多保留最近 240 帖，单帖 ≤ 2000 字符）；发帖里按 `@成员id` 唤醒，未知 id 只当普通文本，`@all` 只有 Leader 能用。被 `@` 到：运行中成员用 `steer` 在安全点注入；`APPROVED/IDLE`、无人为暂停且并发未满时起一轮全工具聊天回合（6 模型回合 / 300 秒，每轮最多 5 帖；不产出信封、不改任务/ownership、不写 `output.md`、不进 `wait`；没发过帖时最后回复作 `kind:"answer"` 帖入板，越界写按该成员任务的 ownedPaths 记警告）；其余留待下次派发按 `channelCursor`（游标，最多注入 12 条引用块）补读。`answer` 帖不起聊天回合，只在提问的成员仍在运行时用 `steer` 回传给它（空闲则等下次派发补读），一问一答不会互相点火。`status` 给聊天板计数与正在聊天的成员，并固定一行通道状态（`Channel: ready` / `not started yet` / `unavailable - …`）；失败只发通知，不自动重试。
-- `@leader` 上行：任何成员发帖带 `@leader` 即登记一条 `OPEN` 的 `question` 请求（来源绑定当前操作），发一条看板连线，并给主会话一条带 `requestId` 与过 `guardNote` 正文的通知；Leader 可 `steer`、`post` 回板或 `answer-request`。`leader` 是保留名，计划不允许成员取这个名字（大小写不敏感）。v3 旧快照里的 `memberMessages` 会在恢复时迁成 `kind:"answer"` 的帖并删除旧字段。
+- `@leader` 上行（只在卡住、需要 Leader 拍板时用）：任何成员发帖带 `@leader` 即登记一条 `OPEN` 的 `question` 请求（来源绑定当前操作），发一条看板连线，并给主会话一条带 `requestId` 与过 `guardNote` 正文的通知；Leader 可 `steer`、`post` 回板或 `answer-request`。`leader` 是保留名，计划不允许成员取这个名字（大小写不敏感）。v3 旧快照里的 `memberMessages` 会在恢复时迁成 `kind:"answer"` 的帖并删除旧字段。
 - runtime 永不自动调用下一动作。Leader 解释 Reviewer/专家意见并决定下一显式调用；需要自己拍板时用 `verify`。
 
 Review 轮次的派发正文除 `**Targets**`/`**Submissions**` 外还带 `**Acceptance**` 与（目标有约束时才出现的）`**Constraints**`，按 `taskId: 条目` 逐条列出每个目标的验收标准与约束。Reviewer 不需要回头要验收标准，也不需要为盲审在板上发帖要标准；这两个字段名同时也是看板任务浮层能解析的字段头。
@@ -139,7 +139,7 @@ execution 的重派分两种。**完整派发**（`attempt === 0`、成员换了
 | expert 轮次 | Leader 等 expert 信封（debugger/product/optimizer 的只读结论） | 不改变：不取 ownership、不写 verdict |
 | consult 轮次 | Leader 等成员的一句话纯文本回答；不绑任务、不收信封 | 工具层只读：consult is a read-only short Q&A whose turn blocks all but read-only tools（白名单 `read/grep/find/ls/ffgrep/fffind/glob`，其余在 `tool_call` 处硬拦截，member-chat.ts:105）；轮次不绑 taskIds、任务状态前后不变（runtime.ts:consultDispatchTask） |
 | 聊天板：steer / 聊天回合 / 游标补读 | 运行中→安全点 `steer` 并推游标；空闲→全工具聊天回合（没发过帖时回复作 answer 帖入板）；其余→下一次派发按游标补读 | 不改变：聊天回合的越界写按该成员自己任务的 ownedPaths 记警告，块末声明不授予写入权 |
-| 聊天板 `@leader` | 主会话收到一条带 `requestId` 的通知；Leader 可 `steer` / `post` / `answer-request` | 不改变：只登记一条 `OPEN` 请求，不动任务/ownership/验收标准 |
+| 聊天板 `@leader` | 只在卡住、需要 Leader 拍板时用；主会话收到一条带 `requestId` 的通知；Leader 可 `steer` / `post` / `answer-request` | 不改变：只登记一条 `OPEN` 请求，不动任务/ownership/验收标准 |
 
 表外边界：只读锁只留给 `consult`（白名单 `read/grep/find/ls/ffgrep/fffind/glob`，其余在 `tool_call` 处硬拦截，member-chat.ts）；回合类型由 `isReadOnlyTurn` 只看首个非空行判定，普通材料里引用 `[readonly-turn]` 不会把回合翻成只读。聊天回合上限 6 个模型回合 / 300 秒（channel-protocol.ts），可用全部工具，但没有任务契约与报告信封。
 
@@ -158,33 +158,51 @@ execution 的重派分两种。**完整派发**（`attempt === 0`、成员换了
 
 ## Settled JSON Contract
 
-常规完成的轮次信封上方不写任何正文，最后一个非空行是单行 JSON 即算交活；只有 BLOCKED、做了值得 Leader 知道的假设或需要人工操作时，才在信封上方写不超过 3 行短要点。不得用代码围栏。runtime 对字段、数量、长度和目标 ID 严格校验，不解析正文猜状态。
+本节讲最终汇报，节名沿用旧称。现在的主格式是回复末尾一个 `<report>…</report>` 块，块内逐行键值；旧版单行 JSON 信封（`{"agent_team_report":{…}}`）仍然兼容：找不到 `<report>` 块时按旧 JSON 解析，其中 `evidence`、`requests` 缺省按 `[]` 收。`type` 与 `taskId`/`reviewRoundId`/`expertRoundId` 由 runtime 按本次派发填入，成员不写。
+
+常规完成的轮次块上方不写任何正文，最后一个非空内容是 `</report>` 即算交活；只有 BLOCKED、做了值得 Leader 知道的假设或需要人工操作时，才在块上方写不超过 3 行短要点。不得用代码围栏。runtime 对必备字段、数量、长度严格校验，不解析正文猜状态。
 
 Execution：
 
-```json
-{"agent_team_report":{"type":"execution","taskId":"<id>","status":"SUBMITTED|BLOCKED","summary":"<short>","evidence":["<path/ref>"],"requests":[{"kind":"question|scope|dependency|human","text":"<request>"}]}}
+```text
+<report>
+status: SUBMITTED
+summary: 一句结论
+evidence: 小说/x/运行/ch010.draft.md:1
+</report>
 ```
 
 Review：
 
-```json
-{"agent_team_report":{"type":"review","reviewRoundId":"<id>","summary":"<short>","evidence":[],"requests":[],"decisions":[{"taskId":"<id>","verdict":"VERIFIED|FIX_REQUIRED","fix_prompt":"<required only for FIX_REQUIRED>"}]}}
+```text
+<report>
+summary: pipe 通过，docs 需返工
+verdict: pipe VERIFIED
+verdict: docs FIX_REQUIRED
+<fix docs>
+多行修改意见
+</fix>
+</report>
 ```
 
 Expert：
 
-```json
-{"agent_team_report":{"type":"expert","expertRoundId":"<id>","summary":"<short>","evidence":[],"requests":[]}}
+```text
+<report>
+summary: 一句结论
+evidence: 小说/x/运行/ch010.draft.md:1
+</report>
 ```
 
-consult 例外：一句话只读短问答不要信封，也不查 `summary` 字段——直接把简洁纯文本作为本轮最终文本，runtime 取它写 `round.summary`。expert 的三种只读专家仍用上面的 Expert 信封。
+逐行键值：`status` 只有执行任务写，取 `SUBMITTED` 或 `BLOCKED`；`summary` 必填，一句结论；`evidence:` 与 `request:` 选填且可写多行，`request:` 写成 `kind | 正文`，kind 取 `question`/`scope`/`dependency`/`human`；审查轮每个目标一行 `verdict: <taskId> VERIFIED|FIX_REQUIRED`，判 `FIX_REQUIRED` 的目标必须带同名的 `<fix taskId>…</fix>` 块（`<fix>` 与 `</fix>` 各自独占一行）。不认识的键行忽略；键名大小写不敏感，冒号接受 `:` 与 `：`，值两侧成对的引号或反引号会去掉。缺 `summary`（执行任务还缺 `status`，审查轮缺 `verdict`）进 `REPORT_INVALID` 并指明缺什么；`summary` 超过 2000 字截断收下，`evidence` 超过 40 条、`request` 超过 10 条只收前面几条。
 
-Execution 不能自报 VERIFIED。Leader 直审不走成员信封：`verify {taskId, verdict, fixPrompt?}` 直接写任务状态；`VERIFIED` 不带 `fixPrompt`，`FIX_REQUIRED` 必须带。成员 review 信封里的字段仍叫 `fix_prompt`。`summary` 只写一句判定式结论（做了什么、结果数字），与信封上方那几行要点互不复述。Envelope 缺失/损坏/越界进入 `REPORT_INVALID`，保留正文与锁，通知 Leader；不自然语言猜测、不自动重试。所有协作请求随 envelope 交 Leader；成员之间与成员对 Leader 的信息交换只有 runtime 代管的共享聊天板 `team_chat`（与 Leader 的 `post`/`read`），没有自由 RPC、文件信箱或任务协商。
+consult 例外：一句话只读短问答不要信封，也不查 `summary` 字段——直接把简洁纯文本作为本轮最终文本，runtime 取它写 `round.summary`。expert 的三种只读专家仍用上面的 Expert 汇报块。
+
+Execution 不能自报 VERIFIED。Leader 直审不走成员信封：`verify {taskId, verdict, fixPrompt?}` 直接写任务状态；`VERIFIED` 不带 `fixPrompt`，`FIX_REQUIRED` 必须带。成员 review 的返工正文写进 `<fix taskId>…</fix>` 块，落到内部结构里仍叫 `fix_prompt`。`summary` 只写一句判定式结论（做了什么），与块上方那几行要点互不复述。Envelope 缺失/损坏/越界进入 `REPORT_INVALID`，保留正文与锁，通知 Leader；不自然语言猜测、不自动重试。所有协作请求随 envelope 交 Leader；成员之间与成员对 Leader 的信息交换只有 runtime 代管的共享聊天板 `team_chat`（与 Leader 的 `post`/`read`），没有自由 RPC、文件信箱或任务协商。
 
 上面的外壳由 runtime 在每次派发时追加在提示词最末尾，是权威文本（报纸上只会多一段“Authoritative report envelope”）。plan 里的 `outputContract` 只写额外约束（篇幅、不得粘贴全文等），不要重写或改写外壳，也不要给成员另一套字段形状。
 
-Evidence 内容规范（写入每个 dispatch prompt 的硬约束）：`evidence` 数组元素只写纯中文的路径/行号描述，必须用 `path:line` 冒号格式（如 `src/a.ts:42`，一律用正斜杠 `/`），禁止散文式「第 N 行」写法；禁止反斜杠、禁止贴 Swift 或其他代码片段、禁止照抄示例内容。envelope 必须是最后一个非空行、裸的单行 JSON：禁止代码围栏/```，禁止 Markdown 包裹，正文后不留空行或注释。flash 类小模型会复制示例代码或围栏，违反即 `REPORT_INVALID`。
+Evidence 内容规范（写入每个 dispatch prompt 的硬约束）：`evidence` 行只写纯中文的路径/行号描述，必须用 `path:line` 冒号格式（如 `src/a.ts:42`，一律用正斜杠 `/`），禁止散文式「第 N 行」写法；禁止反斜杠、禁止贴 Swift 或其他代码片段、禁止照抄示例内容。汇报块必须落在回复最后：`<report>` 与 `</report>` 各自独占一行，`</report>` 之后不再有非空正文，正文后不留空行或注释；禁止代码围栏/```，禁止 Markdown 包裹（整块被一对完整围栏包住时虽然也收，但不要这么写）。flash 类小模型会复制示例代码或围栏，违反即 `REPORT_INVALID`。
 
 成员会话按 sessionId 复用：修订 instructions 后旧历史仍主导输出，重发同样 prompt 大概率复现同一错误。标准恢复流程：连续 REPORT_INVALID（或明显被旧上下文污染）时 kill 舍弃该成员，amendment 新增替补（新 sessionId + 新指令）并把 reviewerId/任务派发切过去；旧成员保留名册闲置。不要反复重试同一成员。
 

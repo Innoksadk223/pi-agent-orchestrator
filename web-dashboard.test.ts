@@ -2513,12 +2513,19 @@ test("every dispatch ends with the literal envelope shell the member must copy",
 	await runtime.execute({ action: "review", reviewRoundId: "review-1", taskIds: ["task-a"], background: false }, ctx);
 	await runtime.execute({ action: "expert", expertRoundId: "opt-1", expertId: "optimizer", taskIds: ["task-a"], objective: "Find low-risk candidates.", background: false }, ctx);
 	const [execution, review, expert] = compatibility.clients.map((client) => client.promptCalls[0]);
-	// 外壳是成员读到的最后一段，而且真实 id 已填好：成员不需要猜 agent_team_report 这个根键。
+	// 汇报模板是成员读到的最后一段，只教 <report> 块，不再出现旧 JSON 外壳。
 	assert.match(execution, /Authoritative report envelope/u);
-	assert.ok(execution.trimEnd().endsWith('{"agent_team_report":{"type":"execution","taskId":"task-a","status":"SUBMITTED","summary":"...","evidence":["path:line"],"requests":[]}}'));
-	assert.ok(review.trimEnd().endsWith('{"agent_team_report":{"type":"review","reviewRoundId":"review-1","summary":"...","evidence":[],"requests":[],"decisions":[{"taskId":"<target>","verdict":"VERIFIED"}]}}'));
-	assert.ok(expert.trimEnd().endsWith('{"agent_team_report":{"type":"expert","expertRoundId":"opt-1","summary":"...","evidence":[],"requests":[]}}'));
-	// 旧的一段式字段枚举已被权威外壳取代，不再要求成员从字段名反推根键。
+	assert.equal(execution.includes("agent_team_report"), false);
+	assert.equal(review.includes("agent_team_report"), false);
+	assert.equal(expert.includes("agent_team_report"), false);
+	assert.ok(execution.trimEnd().endsWith("</report>"));
+	assert.match(execution, /<report>\nstatus: SUBMITTED\nsummary:/u);
+	assert.ok(review.trimEnd().endsWith("</report>"));
+	assert.match(review, /<report>\nsummary:[\s\S]*verdict: pipe VERIFIED/u);
+	assert.ok(expert.trimEnd().endsWith("</report>"));
+	assert.match(expert, /<report>\nsummary:/u);
+	assert.doesNotMatch(expert, /<report>\nstatus:/u);
+	// 旧的一段式字段枚举已被 <report> 块模板取代。
 	assert.doesNotMatch(review, /type=review, reviewRoundId exactly/u);
 	assert.doesNotMatch(expert, /type=expert, expertRoundId exactly/u);
 });
@@ -2867,6 +2874,15 @@ test("inline markdown renderer keeps fences, envelopes, list numbering, and quot
 	const malformed = render('{"agent_team_report": definitely not json}');
 	assert.equal(malformed.length, 1);
 	assert.equal(malformed[0].tagName, "P");
+
+	// (b2) <report>...</report> block also renders as a code block
+	const reportBlock = render("short note\n<report>\nstatus: SUBMITTED\nsummary: 完成了\n</report>");
+	assert.equal(reportBlock.length, 2);
+	assert.equal(reportBlock[0].tagName, "P");
+	assert.equal(reportBlock[1].tagName, "PRE");
+	assert.equal(reportBlock[1].dataset.lang, "report");
+	assert.equal(reportBlock[1].childNodes[0].className, "lang-report");
+	assert.equal(reportBlock[1].childNodes[0].textContent, "<report>\nstatus: SUBMITTED\nsummary: 完成了\n</report>");
 
 	// (c) ordered lists keep source numbering via start; plain prose terminates the list
 	const ordered = render("intro\n3. third\n4. fourth\nprose breaks it\n9. ninth");

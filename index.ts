@@ -37,6 +37,7 @@ function runtimeContext(pi: ExtensionAPI, ctx: ExtensionContext): RuntimeContext
 		// a new main-agent turn when idle). The Dashboard is not involved in this
 		// path, so the main agent never depends on the viewer to learn a result.
 		sendParentMessage: (message, options) => pi.sendMessage(message, options),
+		isIdle: () => ctx.isIdle(),
 		// Model catalogue for the Dashboard switcher: the parent's registry snapshot
 		// (public ExtensionContext.modelRegistry.getAvailable).
 		listModels: () =>
@@ -61,6 +62,7 @@ function errorText(error: unknown): string {
 export function observeLeaderStatus(
 	pi: Pick<ExtensionAPI, "on">,
 	publish: (state: DashboardLeaderState) => void,
+	onSettled?: (ctx: ExtensionContext) => void,
 ): () => DashboardLeaderState {
 	let state: DashboardLeaderState = { status: "UNKNOWN", tools: [] };
 	const activeTools = new Map<string, string>();
@@ -124,6 +126,7 @@ export function observeLeaderStatus(
 	pi.on("agent_settled", (_event, ctx) => {
 		activeTools.clear();
 		syncFromContext("IDLE", ctx);
+		onSettled?.(ctx);
 	});
 	pi.on("model_select", (event, ctx) => {
 		const model = formatModel(event?.model ?? ctx?.model);
@@ -503,7 +506,12 @@ export default function agentOrchestrator(pi: ExtensionAPI) {
 
 	const compatibility = new PiCompatibilityAdapter();
 	let dashboard: WebDashboard | undefined;
-	const leaderState = observeLeaderStatus(pi, (state) => dashboard?.setLeaderState(state));
+	let runtimeRef: TeamRuntime | undefined;
+	const leaderState = observeLeaderStatus(
+		pi,
+		(state) => dashboard?.setLeaderState(state),
+		(ctx) => runtimeRef?.flushParentCompletions(runtimeContext(pi, ctx)),
+	);
 	const runtime: TeamRuntime = new TeamRuntime(compatibility, undefined, undefined, (ctx) => {
 		dashboard = new WebDashboard({
 			openBrowser: async (url) => {
@@ -538,6 +546,7 @@ export default function agentOrchestrator(pi: ExtensionAPI) {
 		dashboard.setLeaderState(leaderState());
 		return dashboard;
 	}, undefined, readAutoApproveDefault(), writeAutoApproveDefault);
+	runtimeRef = runtime;
 
 	// /tree 切换分支：状态必须跟着所选分支重建，否则 status 仍在读上一个分支。
 	// 同一会话里 Pi 可能已把该分支的旧 loadout 恢复成没有 tool_search，这里补检索入口；

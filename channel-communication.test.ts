@@ -613,17 +613,14 @@ test("@leader 通知在推送前复核请求状态：已解决的请求不再给
 			const openText = notified.find((text) => text.includes(request.id))!;
 			assert.match(openText, /可立即回复：agent_team \{action:"steer"/u);
 
-			// 推送前已解决：同一请求再来一条通知，必须改口并撤掉动作建议。
+			// 推送前已解决：已非 OPEN 的 @leader 请求直接丢弃，不再发送「无需再答复」噪音。
 			notified.length = 0;
 			const second = appendChannelPost(team, { from: "coder-b", text: "@leader 另一个问题", mentions: ["@leader"], at: NOW })!;
 			(runtime as any).notifyLeader(team, second, ctx);
 			const resolved = team.pendingRequests.at(-1)!;
 			resolved.status = "RESOLVED";
-			await waitFor(() => notified.length > 0, "resolved leader notification");
-			const resolvedText = notified.join("\n");
-			assert.match(resolvedText, /已是 RESOLVED，无需再答复/u);
-			assert.doesNotMatch(resolvedText, /可立即回复/u, "已解决请求不得再建议当场会失败的动作");
-			assert.ok(resolvedText.includes(resolved.id));
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.deepEqual(notified, [], "已解决的 @leader 请求不再推送任何消息");
 
 			// 团队已收尾：请求连带的意图一起作废，一条都不推。
 			notified.length = 0;

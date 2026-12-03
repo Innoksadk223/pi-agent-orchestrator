@@ -649,38 +649,37 @@ const SET_MODEL_MEMBER_FIELDS = ["id", "model", "thinking"] as const;
 
 // 协议块固定以这句开头；派发剥离依赖它，不要改这句。
 const REPORT_PROTOCOL_START = "End with exactly one report envelope as the final non-empty line.";
-const EVIDENCE_GUIDELINE = `${REPORT_PROTOCOL_START} Bare JSON is preferred; one fence containing only that JSON is accepted. Evidence items use path:line with /, not prose, backslashes, or code.`;
-// 派发时生成的权威外壳。成员看不到 agent_team_report 这个根键就只能猜，实测失败里绝大多数
-// 都是漏掉外壳（把 type/taskId/... 平铺在根上）或把 requests 写成字符串。
+const EVIDENCE_GUIDELINE = `${REPORT_PROTOCOL_START} Put a <report>...</report> block at the end of the reply. Evidence items are optional path:line references with /.`;
+// 派发时生成的权威汇报说明。type 与 taskId/reviewRoundId/expertRoundId 由插件按本次派发填入。
 const ENVELOPE_RULES =
-	'Authoritative report envelope, overriding any earlier envelope wording: end with exactly one bare JSON object as the final non-empty line - no code fences anywhere, nothing after it. Copy this shell and fill in the values; any extra or renamed key at any level rejects the whole report. A clean round writes no body: the reply ends at that JSON line. Only BLOCKED, an assumption the Leader should know, or human action being needed justifies at most 3 short bullet lines above the envelope. summary is one declarative conclusion (what was done, the result numbers) and never repeats those lines. Evidence items are path:line references (/ not prose, backslashes or code and at most 40 items - merge related findings); requests items are {"kind":"question|scope|dependency|human","text":"..."} and at most 10 items.';
+	"Authoritative report envelope, overriding any earlier report wording: end with a <report>...</report> block as the final content (nothing non-empty after </report>). A clean round writes no body above <report>; only BLOCKED, an assumption the Leader should know, or human action being needed justifies at most 3 short lines above the block. summary is one short conclusion sentence (no self-check numbers or process recap, never repeating those lines). evidence lines (optional, path:line) and request lines (optional, kind | text where kind is question|scope|dependency|human) may repeat.";
 /**
- * 外壳只在派发时生成，绝不写进 TaskState；outputContract 里烘入的协议文本在派发时被剥掉，
+ * 汇报块模板只在派发时生成，绝不写进 TaskState；outputContract 里烘入的协议文本在派发时被剥掉，
  * 避免同一轮出现两套回报写法。
  */
-function envelopeContract(kind: ReportEnvelope["type"], id: string): string {
+function envelopeContract(kind: ReportEnvelope["type"], _id: string): string {
 	const perKind = {
 		execution: {
 			rule: " status is SUBMITTED or BLOCKED.",
-			shell: `{"agent_team_report":{"type":"execution","taskId":"${id}","status":"SUBMITTED","summary":"...","evidence":["path:line"],"requests":[]}}`,
+			template: "<report>\nstatus: SUBMITTED\nsummary: 一句结论\nevidence: 小说/x/运行/ch010.draft.md:1\n</report>",
 		},
 		review: {
-			rule: " One decision per target task; verdict VERIFIED or FIX_REQUIRED, and fix_prompt only with FIX_REQUIRED (never with VERIFIED).",
-			shell: `{"agent_team_report":{"type":"review","reviewRoundId":"${id}","summary":"...","evidence":[],"requests":[],"decisions":[{"taskId":"<target>","verdict":"VERIFIED"}]}}`,
+			rule: " One verdict line per target task (verdict: taskId VERIFIED|FIX_REQUIRED); every FIX_REQUIRED target must have a matching <fix taskId>...</fix> block.",
+			template: "<report>\nsummary: pipe 通过，docs 需返工\nverdict: pipe VERIFIED\nverdict: docs FIX_REQUIRED\n<fix docs>\n多行修改意见\n</fix>\n</report>",
 		},
 		expert: {
 			rule: "",
-			shell: `{"agent_team_report":{"type":"expert","expertRoundId":"${id}","summary":"...","evidence":[],"requests":[]}}`,
+			template: "<report>\nsummary: 一句结论\nevidence: 小说/x/运行/ch010.draft.md:1\n</report>",
 		},
 	}[kind];
-	return `${ENVELOPE_RULES}${perKind.rule} Shell: ${perKind.shell}`;
+	return `${ENVELOPE_RULES}${perKind.rule}\n${perKind.template}`;
 }
 /**
- * 续跑只重述外壳与最容易报错的几条：完整协议首轮已经给过，同一段长文再发一遍
- * 只是重复。Shell 与每类规则仍由 envelopeContract 单一生成，这里只换掉长前言。
+ * 续跑只重述模板与最容易出错的几条：完整协议首轮已经给过，同一段长文再发一遍
+ * 只是重复。模板与每类规则仍由 envelopeContract 单一生成，这里只换掉长前言。
  */
 const RESUME_ENVELOPE_RULES =
-	"Authoritative report envelope, unchanged from this session's first dispatch: end with exactly one bare JSON object as the final non-empty line - no code fences, nothing after it; copy the shell below and rename no keys; a clean round adds no body, and only BLOCKED, an assumption the Leader should know, or needed human action earns up to 3 short lines; summary never repeats them.";
+	"Authoritative report envelope (unchanged): end with <report>...</report>, nothing after; a clean round adds no body, else up to 3 short lines; summary is one conclusion sentence, never repeating them; evidence optional.";
 function reportContract(type: string, idField: string, id: string, fields: string): string {
 	return `${EVIDENCE_GUIDELINE} type=${type}, ${idField} exactly ${id}; ${fields}.`;
 }
@@ -1446,12 +1445,11 @@ export function memberTextForPrompt(text: string): string {
 }
 
 /**
- * 每一份成员派发正文里的唯一一句「用板交流」：板上没有未读帖时，成员本来整轮提示词里
- * 只有 tool description 提过聊天板，很容易默干到底。三处派发与精简续跑共用这一行，
- * 不各写一份；带 @leader 是因为没被 @ 的帖不会唤醒任何人。
+ * 每一份成员派发正文里的唯一一句「用板交流」：三处派发与精简续跑共用这一行，
+ * 明确交活只走 <report>、不发交活帖，聊天板用于队友协作，只有卡住需要 Leader 拍板时才 @leader。
  */
 const CHANNEL_PUSH_LINE =
-	"队友沟通走 team_chat：进展、发现、判断、风险随手发帖，别等被问才开口，协作时主动找队友沟通；积极使用群聊，要谁回应就 @成员id，要 Leader 看见就 @leader。";
+	"交活只写进 <report>，不在聊天板发交活帖；聊天板用来和队友协作，要谁回应就 @成员id；只有卡住、需要 Leader 拍板时才 @leader。";
 
 /**
  * 聊天板注入块：游标之后未读的一批帖子，逐条按引用块送进提示词。
@@ -1545,6 +1543,9 @@ export interface RuntimeContext {
 		message: { customType: string; content: string; display: boolean; details?: unknown },
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	) => void;
+	// Optional parent-session idle probe: when the parent Pi is busy, queued
+	// notifications wait for agent_settled instead of firing a 10ms timer.
+	isIdle?: () => boolean;
 }
 
 export type DashboardFactory = (ctx: RuntimeContext) => TeamDashboard;
@@ -1932,7 +1933,282 @@ function parseRequests(value: unknown): ReportRequest[] {
 	});
 }
 
-export function parseReportEnvelope(output: string, expectedType: ReportEnvelope["type"]): ReportEnvelope {
+const REQUEST_KINDS = new Set<ReportRequest["kind"]>(["question", "scope", "dependency", "human"]);
+
+function stripPairedQuotes(value: string): string {
+	const trimmed = value.trim();
+	if (trimmed.length >= 2) {
+		const first = trimmed[0];
+		const last = trimmed[trimmed.length - 1];
+		const paired = (first === "\"" && last === "\"")
+			|| (first === "'" && last === "'")
+			|| (first === "`" && last === "`")
+			|| (first === "“" && last === "”")
+			|| (first === "‘" && last === "’");
+		if (paired) return trimmed.slice(1, -1).trim();
+	}
+	return trimmed;
+}
+
+const REPORT_OPEN_LINE = /^<report>$/iu;
+const REPORT_CLOSE_LINE = /^<\/report>$/iu;
+const FIX_OPEN_LINE = /^<fix\s+([^\s>]+)>$/iu;
+const FIX_CLOSE_LINE = /^<\/fix>$/iu;
+const CODE_FENCE_OPEN_LINE = /^```[^\r\n]*$/u;
+const CODE_FENCE_CLOSE_LINE = /^```$/u;
+
+/** 判断输出末尾是否是可解析的旧 JSON 信封（裸末尾行或末尾完整 JSON 围栏）。 */
+function hasTrailingLegacyJson(output: string): boolean {
+	try {
+		const candidate = reportEnvelopeJson(output);
+		const parsed = JSON.parse(candidate);
+		return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed) && "agent_team_report" in parsed);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * 按行扫描提取最后一个独立的 <report>...</report> 块（成对独占行）。
+ * - 若 <report> 位于一对完整代码围栏（```...```）内，仅允许 </report> 后紧跟该收围栏，之后不能再有非空内容。
+ * - 若找不到独立的 <report> 块，返回 null（回退旧 JSON）。
+ * - 若前文出现过示例 <report> 块但输出末尾本身是合法旧 JSON 信封，返回 null 按旧格式收下。
+ * - 若 <report> 块后存在真正的非空尾随正文，抛 REPORT_ENVELOPE_MISSING。
+ */
+function extractReportBlock(trimmed: string): string | null {
+	const lines = trimmed.split(/\r?\n/u);
+	// 先找出所有按行配对的 <report>...</report> 块。
+	// 在 <fix ...> 块内部，</report> 属于返工正文；只有最后一个与当前 <fix> 配对的 </fix> 才退出返工块，
+	// 因此若正文里顺手提到独占一行的 </fix> 且后面仍有更晚的 </fix>（在下一个 <fix ...> 之前），仍在返工块内。
+	const blocks: Array<{ start: number; end: number }> = [];
+	let openIndex = -1;
+	let fixCloseIndex = -1;
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!.trim();
+		if (openIndex < 0) {
+			if (REPORT_OPEN_LINE.test(line)) {
+				openIndex = i;
+				fixCloseIndex = -1;
+			}
+			continue;
+		}
+		if (fixCloseIndex >= 0) {
+			if (i === fixCloseIndex) fixCloseIndex = -1;
+			continue;
+		}
+		if (FIX_OPEN_LINE.test(line)) {
+			// 在下一个 <fix ...> 或下一个 <report> 之前，找最后一个独占行 </fix> 作为本返工块收尾。
+			let boundary = lines.length;
+			for (let j = i + 1; j < lines.length; j++) {
+				const candidate = lines[j]!.trim();
+				if (FIX_OPEN_LINE.test(candidate) || REPORT_OPEN_LINE.test(candidate)) {
+					boundary = j;
+					break;
+				}
+			}
+			for (let j = boundary - 1; j > i; j--) {
+				if (FIX_CLOSE_LINE.test(lines[j]!.trim())) {
+					fixCloseIndex = j;
+					break;
+				}
+			}
+			continue;
+		}
+		if (REPORT_CLOSE_LINE.test(line)) {
+			blocks.push({ start: openIndex, end: i });
+			openIndex = -1;
+			fixCloseIndex = -1;
+		}
+	}
+	// 处理未闭合的 <report>：若前面进过 <fix> 且正文里出现了未配对的 </report> 导致错过收尾，
+	// 或最后一个 <fix> 内部写了 </report> 后还有最终的 </fix> 和 </report>：上面的状态机已经
+	// 在 inFix=true 时跳过内部 </report>，等遇到 </fix> 再闭合外层 </report>。
+	if (blocks.length === 0) return null;
+	const last = blocks[blocks.length - 1]!;
+	// 检查最后一个 <report> 块之后的内容
+	let afterIndex = last.end + 1;
+	// 跳过块后空行再看是否只有收围栏
+	while (afterIndex < lines.length && lines[afterIndex]!.trim() === "") afterIndex++;
+	if (afterIndex < lines.length) {
+		// 检查是否是“完整代码围栏包住该 <report> 块”：仅当 <report> 前紧邻开围栏（允许空行），且 </report> 后仅有一行 ``` 收围栏。
+		const closingFence = CODE_FENCE_CLOSE_LINE.test(lines[afterIndex]!.trim());
+		let restIndex = afterIndex + 1;
+		while (restIndex < lines.length && lines[restIndex]!.trim() === "") restIndex++;
+		if (closingFence && restIndex === lines.length) {
+			let beforeIndex = last.start - 1;
+			while (beforeIndex >= 0 && lines[beforeIndex]!.trim() === "") beforeIndex--;
+			if (beforeIndex >= 0 && CODE_FENCE_OPEN_LINE.test(lines[beforeIndex]!.trim())) {
+				return lines.slice(last.start + 1, last.end).join("\n");
+			}
+		}
+		// 前文展示过示例 <report> 块，而末尾本身是合法旧 JSON 信封：退回旧 JSON 解析。
+		if (hasTrailingLegacyJson(trimmed)) return null;
+		throw new ReportEnvelopeError("<report> 块后面不允许再有非空正文。", "REPORT_ENVELOPE_MISSING");
+	}
+	return lines.slice(last.start + 1, last.end).join("\n");
+}
+
+function parseReportBlock(
+	block: string,
+	expectedType: ReportEnvelope["type"],
+	dispatchId: string,
+): ReportEnvelope {
+	const lines = block.split(/\r?\n/u);
+	const fixBlocks = new Map<string, string>();
+	const fieldLines: string[] = [];
+	let i = 0;
+	while (i < lines.length) {
+		const openMatch = FIX_OPEN_LINE.exec(lines[i]!.trim());
+		if (!openMatch) {
+			fieldLines.push(lines[i]!);
+			i++;
+			continue;
+		}
+		const target = stripPairedQuotes(openMatch[1]!);
+		// 在下一个 <fix ...> 行（或块尾）之前，取最后一个独占行的 </fix> 作为本返工块的结束边界，
+		// 这样返工正文里写到 </fix>（甚至独占一行）也不会提前截断后续修改意见。
+		let nextFixOpen = lines.length;
+		for (let j = i + 1; j < lines.length; j++) {
+			if (FIX_OPEN_LINE.test(lines[j]!.trim())) {
+				nextFixOpen = j;
+				break;
+			}
+		}
+		let closeIndex = -1;
+		for (let j = nextFixOpen - 1; j > i; j--) {
+			if (FIX_CLOSE_LINE.test(lines[j]!.trim())) {
+				closeIndex = j;
+				break;
+			}
+		}
+		if (closeIndex < 0) {
+			// 未闭合的 <fix> 不吞掉后续字段行，退回按普通行处理
+			fieldLines.push(lines[i]!);
+			i++;
+			continue;
+		}
+		if (target) fixBlocks.set(target, lines.slice(i + 1, closeIndex).join("\n").trim());
+		i = closeIndex + 1;
+	}
+	let status = "";
+	let summary = "";
+	const evidence: string[] = [];
+	const requests: ReportRequest[] = [];
+	const verdicts: Array<{ taskId: string; verdict: "VERIFIED" | "FIX_REQUIRED" }> = [];
+	for (const rawLine of fieldLines) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		const match = /^([A-Za-z_][\w-]*)[ \t]*[:：](.*)$/u.exec(line);
+		if (!match) continue;
+		const key = match[1].toLowerCase();
+		const rawValue = match[2].trim();
+		if (key === "summary") {
+			const value = stripPairedQuotes(rawValue);
+			if (value) summary = value;
+		} else if (key === "status") {
+			status = stripPairedQuotes(rawValue).toUpperCase();
+		} else if (key === "evidence") {
+			const value = stripPairedQuotes(rawValue);
+			if (value && evidence.length < 40) evidence.push(value.slice(0, 1000));
+		} else if (key === "request") {
+			// 收满 10 条后先跳过超额行，再做格式校验，避免第 11 条写坏导致整份汇报作废。
+			if (requests.length >= 10) continue;
+			if (!rawValue) continue;
+			// 先按 | 分隔，再分别去掉 kind 与 text 各自的成对引号；若整行被一层成对引号包住也兼容。
+			let sep = rawValue.indexOf("|");
+			let left = "";
+			let right = "";
+			if (sep >= 0) {
+				left = rawValue.slice(0, sep);
+				right = rawValue.slice(sep + 1);
+				// 如果整行外面套了一对引号（例如 "question | 要问的事"），左半段开头与右半段结尾是成对引号。
+				const unwrapped = stripPairedQuotes(rawValue);
+				if (unwrapped !== rawValue && !stripPairedQuotes(left).match(/^[A-Za-z]+$/u)) {
+					const innerSep = unwrapped.indexOf("|");
+					if (innerSep >= 0) {
+						left = unwrapped.slice(0, innerSep);
+						right = unwrapped.slice(innerSep + 1);
+					}
+				}
+			} else {
+				throw new ReportEnvelopeError("request 行缺少 kind | text 分隔符。");
+			}
+			const kind = stripPairedQuotes(left).toLowerCase();
+			const text = stripPairedQuotes(right);
+			if (!REQUEST_KINDS.has(kind as ReportRequest["kind"])) {
+				throw new ReportEnvelopeError(`request 类型不合法：${kind}（只允许 question/scope/dependency/human）。`);
+			}
+			if (!text) throw new ReportEnvelopeError("request 行缺少正文内容。");
+			requests.push({ kind: kind as ReportRequest["kind"], text: text.slice(0, 1000) });
+		} else if (key === "verdict") {
+			const value = stripPairedQuotes(rawValue);
+			const verdictMatch = /^(\S+)\s+(\S+)$/u.exec(value);
+			if (!verdictMatch) throw new ReportEnvelopeError(`verdict 行格式不合法：${value}。`);
+			const taskId = stripPairedQuotes(verdictMatch[1]);
+			const verdict = stripPairedQuotes(verdictMatch[2]).toUpperCase();
+			if (!taskId || taskId.length > 64) throw new ReportEnvelopeError(`verdict 目标不合法：${taskId}。`);
+			if (verdict !== "VERIFIED" && verdict !== "FIX_REQUIRED") {
+				throw new ReportEnvelopeError(`verdict 值不合法：${verdict}（只允许 VERIFIED 或 FIX_REQUIRED）。`);
+			}
+			verdicts.push({ taskId, verdict });
+		}
+	}
+	if (!summary) throw new ReportEnvelopeError("汇报缺少必填字段 summary。");
+	const boundedSummary = summary.slice(0, 2000);
+	if (expectedType === "execution") {
+		if (!status) throw new ReportEnvelopeError("执行任务汇报缺少必填字段 status。");
+		if (status !== "SUBMITTED" && status !== "BLOCKED") {
+			throw new ReportEnvelopeError(`执行任务 status 不合法：${status}（只允许 SUBMITTED 或 BLOCKED）。`);
+		}
+		return {
+			type: "execution",
+			taskId: dispatchId,
+			status,
+			summary: boundedSummary,
+			evidence,
+			requests,
+		};
+	}
+	if (expectedType === "expert") {
+		return {
+			type: "expert",
+			expertRoundId: dispatchId,
+			summary: boundedSummary,
+			evidence,
+			requests,
+		};
+	}
+	if (verdicts.length < 1 || verdicts.length > MAX_PARALLEL_TASKS) {
+		throw new ReportEnvelopeError(`审查汇报缺少合法的 verdict 行（需 1-${MAX_PARALLEL_TASKS} 条）。`);
+	}
+	const decisions = verdicts.map(({ taskId, verdict }) => {
+		if (verdict === "FIX_REQUIRED") {
+			const fixPrompt = fixBlocks.get(taskId);
+			if (!fixPrompt) throw new ReportEnvelopeError(`审查目标 ${taskId} 判为 FIX_REQUIRED，缺少对应的 <fix ${taskId}>...</fix> 块。`);
+			return { taskId, verdict, fix_prompt: fixPrompt.slice(0, 8000) };
+		}
+		// VERIFIED 允许带同名 fix 块并忽略。
+		return { taskId, verdict };
+	});
+	return {
+		type: "review",
+		reviewRoundId: dispatchId,
+		summary: boundedSummary,
+		evidence,
+		requests,
+		decisions,
+	};
+}
+
+export function parseReportEnvelope(
+	output: string,
+	expectedType: ReportEnvelope["type"],
+	dispatchId = "",
+): ReportEnvelope {
+	const trimmed = output.trim();
+	if (!trimmed) throw new ReportEnvelopeError("No new assistant text was produced for this dispatch.", "REPORT_NO_ASSISTANT_TEXT");
+	const block = extractReportBlock(trimmed);
+	if (block !== null) return parseReportBlock(block, expectedType, dispatchId);
 	const candidate = reportEnvelopeJson(output);
 	let parsed: unknown;
 	try {
@@ -1945,8 +2221,8 @@ export function parseReportEnvelope(output: string, expectedType: ReportEnvelope
 	const report = reportRecord(root.agent_team_report, "agent_team_report");
 	if (report.type !== expectedType) throw new ReportEnvelopeError(`Expected ${expectedType} report, got ${String(report.type)}.`);
 	const summary = boundedString(report.summary, "summary", 2000);
-	const evidence = boundedStrings(report.evidence, "evidence", 40, 1000);
-	const requests = parseRequests(report.requests);
+	const evidence = report.evidence === undefined ? [] : boundedStrings(report.evidence, "evidence", 40, 1000);
+	const requests = report.requests === undefined ? [] : parseRequests(report.requests);
 	if (expectedType === "execution") {
 		exactKeys(report, ["type", "taskId", "status", "summary", "evidence", "requests"], "execution report");
 		if (report.status !== "SUBMITTED" && report.status !== "BLOCKED") throw new ReportEnvelopeError("Execution status must be SUBMITTED or BLOCKED.");
@@ -2078,8 +2354,12 @@ export class TeamRuntime {
 	// Results of background (detached) runs, keyed by memberKey, written when the run settles.
 	// wait reads these; stop/shutdown clear them alongside their client lifecycle.
 	private readonly backgroundResults = new Map<string, MemberRunResult>();
-	private readonly parentCompletionQueues = new WeakMap<RuntimeContext, ParentCompletion[]>();
-	private readonly parentCompletionScheduled = new WeakSet<RuntimeContext>();
+	// 已被 wait 取走的后台结果对象：用于 flush 时丢弃同一结果对应的过期完成通知。
+	private readonly collectedBackgroundResults = new WeakSet<MemberRunResult>();
+	private readonly parentCompletionQueues = new Map<RuntimeContext, ParentCompletion[]>();
+	private readonly parentCompletionTimers = new Map<RuntimeContext, ReturnType<typeof setTimeout>>();
+	// 等 agent_settled 时的 30 秒复查兜底定时器（覆盖手动压缩等没有 agent_settled 的路径）。
+	private parentCompletionIdleWatch?: ReturnType<typeof setTimeout>;
 	// Active settle waits for background runs, keyed by memberKey; stop/shutdown cancel
 	// these so a stopped member's background finalization does not hang until idle timeout.
 	private readonly settleWaits = new Map<string, SettledIdleWait>();
@@ -2166,6 +2446,14 @@ export class TeamRuntime {
 		this.backgroundResults.clear();
 		for (const wait of this.settleWaits.values()) wait.cancel();
 		this.settleWaits.clear();
+		for (const timer of this.parentCompletionTimers.values()) clearTimeout(timer);
+		this.parentCompletionTimers.clear();
+		if (this.parentCompletionIdleWatch) {
+			clearTimeout(this.parentCompletionIdleWatch);
+			this.parentCompletionIdleWatch = undefined;
+		}
+		this.parentCompletionQueues.clear();
+		this.queuedParentCompletions = 0;
 		// 旧 child 的聊天板凭据全部作废(进程可能已不在本会话内)。
 		this.channelBridge?.revokeAll();
 		this.chatTurns.clear();
@@ -3291,20 +3579,11 @@ export class TeamRuntime {
 				const live = this.state.teams[team.id];
 				if (!live) return undefined;
 				const current = (live.pendingRequests ?? []).find((item) => item.id === request.id);
-				if (!current) return undefined;
-				if (current.status === "OPEN") {
-					const sender = live.members[post.from];
-					const key = memberKey(live.id, post.from);
-					const canSteer = Boolean(sender && this.active.has(key) && sender.status !== "STOPPED");
-					return { content: [head, quoted, canSteer ? actions : inactiveActions].join("\n"), details };
-				}
-				return {
-					content: [
-						`Agent Team 聊天板：${live.id}/${post.from} 在帖 #${post.seq} 里的 @leader 请求已是 ${current.status}，无需再答复。`,
-						`requestId=${request.id} —— 这条通知只作记录，不要再 steer/post/answer-request。`,
-					].join("\n"),
-					details,
-				};
+				if (!current || current.status !== "OPEN") return undefined;
+				const sender = live.members[post.from];
+				const key = memberKey(live.id, post.from);
+				const canSteer = Boolean(sender && this.active.has(key) && sender.status !== "STOPPED");
+				return { content: [head, quoted, canSteer ? actions : inactiveActions].join("\n"), details };
 			},
 		});
 		return "leader-notified";
@@ -3676,7 +3955,7 @@ export class TeamRuntime {
 				delete consultRound.lastIssue;
 				return this.deltaFor(team, { type: "expert", id: consultRound.id, status: consultRound.status }, consultRound.summary, [], outputPath);
 			}
-			const report = parseReportEnvelope(output, target.type);
+			const report = parseReportEnvelope(output, target.type, target.id);
 			if (target.type === "execution") {
 				const task = team.executionTasks[target.id];
 				const envelope = report as ExecutionEnvelope;
@@ -4006,6 +4285,14 @@ export class TeamRuntime {
 		this.runTargets.clear();
 		for (const wait of this.settleWaits.values()) wait.cancel();
 		this.settleWaits.clear();
+		for (const timer of this.parentCompletionTimers.values()) clearTimeout(timer);
+		this.parentCompletionTimers.clear();
+		if (this.parentCompletionIdleWatch) {
+			clearTimeout(this.parentCompletionIdleWatch);
+			this.parentCompletionIdleWatch = undefined;
+		}
+		this.parentCompletionQueues.clear();
+		this.queuedParentCompletions = 0;
 		this.chatTurns.clear();
 		// 关闭本机聊天板服务并作废所有子进程令牌（进程退出后端口与连接一起释放）。
 		const bridge = this.channelBridge;
@@ -4926,6 +5213,41 @@ export class TeamRuntime {
 	 * deliver must never break member finalization - the parent session may be
 	 * tearing down.
 	 */
+	private parentIdleWatchMs = 30_000;
+
+	/** 安全探测父会话是否空闲：未提供 isIdle 或抛错时按「探测不可用」返回 true（走 10ms 定时）。 */
+	private isParentIdle(ctx: RuntimeContext | undefined): boolean {
+		if (!ctx?.isIdle) return true;
+		try {
+			return Boolean(ctx.isIdle());
+		} catch {
+			return true;
+		}
+	}
+
+	/** 挂起等待 agent_settled 时的 30 秒复查兜底定时器；恢复空闲则 flush，仍忙则再挂。 */
+	private scheduleParentIdleWatch(): void {
+		if (this.parentCompletionIdleWatch || this.parentCompletionQueues.size === 0) return;
+		const timer = setTimeout(() => {
+			this.parentCompletionIdleWatch = undefined;
+			if (this.parentCompletionQueues.size === 0) return;
+			const probeCtx = [...this.parentCompletionQueues.keys()].reverse().find((candidate) => candidate.isIdle);
+			if (!probeCtx || this.isParentIdle(probeCtx)) {
+				this.flushParentCompletions();
+			} else {
+				this.scheduleParentIdleWatch();
+			}
+		}, this.parentIdleWatchMs);
+		timer.unref?.();
+		this.parentCompletionIdleWatch = timer;
+	}
+
+	private clearParentIdleWatch(): void {
+		if (!this.parentCompletionIdleWatch) return;
+		clearTimeout(this.parentCompletionIdleWatch);
+		this.parentCompletionIdleWatch = undefined;
+	}
+
 	private queueParentCompletion(
 		ctx: RuntimeContext,
 		content: string,
@@ -4936,39 +5258,102 @@ export class TeamRuntime {
 		queue.push({ content, details, epoch: this.branchEpoch, ...options });
 		this.queuedParentCompletions += 1;
 		this.parentCompletionQueues.set(ctx, queue);
-		if (this.parentCompletionScheduled.has(ctx)) return;
-		this.parentCompletionScheduled.add(ctx);
-		setTimeout(() => {
-			this.parentCompletionScheduled.delete(ctx);
-			const pending = this.parentCompletionQueues.get(ctx) ?? [];
+		// 父会话正忙时只入队不定时 10ms，等 agent_settled 触发 flush（并挂 30 秒复查兜底）；
+		// 拿不到 isIdle 或 isIdle 抛错、或当前空闲时，保持 10ms 合并定时 flush。
+		if (!this.isParentIdle(ctx)) {
+			this.scheduleParentIdleWatch();
+			return;
+		}
+		if (this.parentCompletionTimers.has(ctx)) return;
+		const timer = setTimeout(() => {
+			this.parentCompletionTimers.delete(ctx);
+			// 实际发送前再查一次空闲态：若在 10ms 窗口内转忙，则延后至 agent_settled / 兜底复查。
+			if (!this.isParentIdle(ctx)) {
+				this.scheduleParentIdleWatch();
+				return;
+			}
+			this.flushParentCompletionsForContexts([ctx], ctx.sendParentMessage);
+		}, 10);
+		this.parentCompletionTimers.set(ctx, timer);
+	}
+
+	/**
+	 * 立即复核并推送已排队的父会话通知；由 index.ts 在 agent_settled 时调用，
+	 * 也可传入指定 ctx 刷新。不同 ctx 包装里的待发项合为一条送达；
+	 * 切分支、过期状态、已 wait 取走、已解决请求会在送达前被丢弃。
+	 */
+	flushParentCompletions(ctx?: RuntimeContext): void {
+		if (this.parentCompletionQueues.size === 0) {
+			this.clearParentIdleWatch();
+			return;
+		}
+		const contexts = [...this.parentCompletionQueues.keys()];
+		const sender = ctx?.sendParentMessage
+			?? [...contexts].reverse().find((candidate) => candidate.sendParentMessage)?.sendParentMessage;
+		this.flushParentCompletionsForContexts(contexts, sender);
+	}
+
+	private flushParentCompletionsForContexts(
+		contexts: RuntimeContext[],
+		sender: RuntimeContext["sendParentMessage"],
+	): void {
+		const drained: Array<{ ctx: RuntimeContext; items: ParentCompletion[] }> = [];
+		for (const ctx of contexts) {
+			const timer = this.parentCompletionTimers.get(ctx);
+			if (timer) {
+				clearTimeout(timer);
+				this.parentCompletionTimers.delete(ctx);
+			}
+			const pending = this.parentCompletionQueues.get(ctx);
+			if (!pending || pending.length === 0) {
+				this.parentCompletionQueues.delete(ctx);
+				continue;
+			}
 			this.parentCompletionQueues.delete(ctx);
 			this.queuedParentCompletions = Math.max(0, this.queuedParentCompletions - pending.length);
-			// 旧分支的迟到通知不得进入新分支；同一次 flush 里若混入新分支通知，只送当前代际。
-			const current = pending.filter((item) => item.epoch === this.branchEpoch);
-			// 推送前复核：已经解决/已收尾的事件不再推，同一事件不重复推。
-			const deliverable: ParentCompletion[] = [];
-			for (const item of current) {
-				if (item.signature && this.deliveredParentCompletions.has(item.signature)) continue;
+			drained.push({ ctx, items: pending });
+		}
+		if (this.parentCompletionQueues.size === 0) this.clearParentIdleWatch();
+		// 旧分支的迟到通知不得进入新分支；同一次 flush 里若混入新分支通知，只送当前代际。
+		const deliverable: Array<{ ctx: RuntimeContext; item: ParentCompletion; resolved: { content: string; details: unknown } }> = [];
+		const seenSignatures = new Set<string>();
+		for (const bucket of drained) {
+			for (const item of bucket.items) {
+				if (item.epoch !== this.branchEpoch) continue;
+				if (item.signature && (this.deliveredParentCompletions.has(item.signature) || seenSignatures.has(item.signature))) continue;
 				const resolved = item.revalidate ? item.revalidate() : { content: item.content, details: item.details };
 				if (!resolved) continue;
-				if (item.signature) this.rememberParentCompletion(item.signature);
-				deliverable.push({ ...item, content: resolved.content, details: resolved.details });
+				if (item.signature) seenSignatures.add(item.signature);
+				deliverable.push({ ctx: bucket.ctx, item, resolved });
 			}
-			if (!ctx.sendParentMessage || deliverable.length === 0) return;
-			try {
-				ctx.sendParentMessage(
-					{
-						customType: AGENT_TEAM_COMPLETION_TYPE,
-						content: deliverable.map((item) => item.content).join("\n\n"),
-						display: true,
-						details: deliverable.length === 1 ? deliverable[0]!.details : { completions: deliverable.map((item) => item.details) },
-					},
-					{ triggerTurn: true, deliverAs: "followUp" },
-				);
-			} catch {
-				// Parent teardown must never affect member finalization.
+		}
+		if (!sender || deliverable.length === 0) return;
+		try {
+			sender(
+				{
+					customType: AGENT_TEAM_COMPLETION_TYPE,
+					content: deliverable.map((entry) => entry.resolved.content).join("\n\n"),
+					display: true,
+					details: deliverable.length === 1
+						? deliverable[0]!.resolved.details
+						: { completions: deliverable.map((entry) => entry.resolved.details) },
+				},
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+			// 只有发送成功才记为已送达签名；失败时放回队列等待下次有效 ctx 重试。
+			for (const entry of deliverable) {
+				if (entry.item.signature) this.rememberParentCompletion(entry.item.signature);
 			}
-		}, 10);
+		} catch {
+			// Parent teardown must never affect member finalization; preserve current-branch items for retry on a live ctx.
+			for (const entry of deliverable) {
+				if (entry.item.epoch !== this.branchEpoch) continue;
+				const existing = this.parentCompletionQueues.get(entry.ctx) ?? [];
+				existing.push(entry.item);
+				this.parentCompletionQueues.set(entry.ctx, existing);
+				this.queuedParentCompletions += 1;
+			}
+		}
 	}
 
 	/** 记住已推送的完成通知签名，只保留最近一段（FIFO），避免无界增长。 */
@@ -4981,9 +5366,25 @@ export class TeamRuntime {
 		}
 	}
 
+	private targetAttempt(team: TeamRecord | undefined, type: RunTarget["type"], id: string): number | undefined {
+		if (!team) return undefined;
+		if (type === "execution") return team.executionTasks[id]?.attempt;
+		if (type === "review") return team.reviewRounds[id]?.attempt;
+		return team.expertRounds[id]?.attempt;
+	}
+
+	private targetStatus(team: TeamRecord | undefined, type: RunTarget["type"], id: string): string | undefined {
+		if (!team) return undefined;
+		if (type === "execution") return team.executionTasks[id]?.status;
+		if (type === "review") return team.reviewRounds[id]?.status;
+		return team.expertRounds[id]?.status;
+	}
+
 	private reportParentCompletion(ctx: RuntimeContext, result: MemberRunResult): void {
 		if (!ctx.sendParentMessage || result.status === "STOPPED") return;
 		const delta = result.delta;
+		const team = this.state.teams[result.team];
+		const capturedAttempt = delta ? this.targetAttempt(team, delta.changed.type, delta.changed.id) : undefined;
 		const content = delta
 			? [
 				`Agent Team delta ${delta.team}: ${delta.changed.type}/${delta.changed.id} -> ${delta.changed.status}`,
@@ -4991,8 +5392,8 @@ export class TeamRuntime {
 				delta.summary ? `Summary: ${delta.summary}` : undefined,
 				delta.requests.length ? `Requests: ${delta.requests.map((request) => `${request.kind}: ${request.text}`).join(" | ")}` : undefined,
 				delta.outputPath ? `Output file: ${delta.outputPath}` : undefined,
-				this.state.teams[result.team]?.members[result.member]?.workspaceWarning
-					? `Workspace warning: ${this.state.teams[result.team]!.members[result.member]!.workspaceWarning}`
+				team?.members[result.member]?.workspaceWarning
+					? `Workspace warning: ${team.members[result.member]!.workspaceWarning}`
 					: undefined,
 			].filter(Boolean).join("\n")
 			: [
@@ -5000,13 +5401,30 @@ export class TeamRuntime {
 				result.outputPath ? `Output file: ${result.outputPath}` : undefined,
 				result.output ? `Summary: ${result.output.slice(0, 1000)}${result.output.length > 1000 ? "...[truncated; use wait for full result]" : ""}` : "(no assistant text)",
 			].filter(Boolean).join("\n");
-		this.queueParentCompletion(ctx, content, delta
+		const details = delta
 			? { delta }
-			: { member: { team: result.team, id: result.member, status: result.status, sessionId: result.sessionId, outputPath: result.outputPath } }, {
-			// 同一事件（同目标、同状态、同计数）只推一次：重复的 settled 增量不再反复唤醒主会话。
+			: { member: { team: result.team, id: result.member, status: result.status, sessionId: result.sessionId, outputPath: result.outputPath } };
+		this.queueParentCompletion(ctx, content, details, {
+			// 同一事件（同目标、同尝试、同状态、同计数）只推一次；不同尝试或不同任务各自保留。
 			signature: delta
-				? `delta:${delta.team}:${delta.changed.type}:${delta.changed.id}:${delta.changed.status}:${JSON.stringify(delta.counts)}`
+				? `delta:${delta.team}:${delta.changed.type}:${delta.changed.id}:${capturedAttempt ?? ""}:${delta.changed.status}:${JSON.stringify(delta.counts)}`
 				: `member:${result.team}:${result.member}:${result.status}:${result.sessionId ?? ""}:${result.outputPath ?? ""}`,
+			// 推送前按任务和本次尝试复核：已被 wait 收取、团队已收尾、或该目标状态/尝试已变化则丢弃；
+			// 不按成员最新结果对象覆盖判定，避免同一成员先交 A 再交 B 时把仍有效的 A 通知冲掉。
+			revalidate: () => {
+				if (this.collectedBackgroundResults.has(result)) return undefined;
+				const live = this.state.teams[result.team];
+				if (!live) return undefined;
+				if (delta) {
+					const liveStatus = this.targetStatus(live, delta.changed.type, delta.changed.id);
+					if (liveStatus !== delta.changed.status) return undefined;
+					if (capturedAttempt !== undefined) {
+						const liveAttempt = this.targetAttempt(live, delta.changed.type, delta.changed.id);
+						if (liveAttempt !== capturedAttempt) return undefined;
+					}
+				}
+				return { content, details };
+			},
 		});
 	}
 
@@ -5022,29 +5440,40 @@ export class TeamRuntime {
 		try {
 			const label = target ? `${target.type}/${target.id}` : `member ${member.team}/${member.id}`;
 			const team = target ? this.state.teams[target.team] : undefined;
-			const changedStatus = target && team
-				? target.type === "execution"
-					? team.executionTasks[target.id]?.status
-					: target.type === "review"
-						? team.reviewRounds[target.id]?.status
-						: team.expertRounds[target.id]?.status
-				: undefined;
+			const changedStatus = target ? this.targetStatus(team, target.type, target.id) : undefined;
+			const capturedAttempt = target ? this.targetAttempt(team, target.type, target.id) : undefined;
 			const delta = target && team && changedStatus
 				? this.deltaFor(team, { type: target.type, id: target.id, status: changedStatus }, message, [])
 				: undefined;
-			ctx.sendParentMessage(
-				{
-					customType: AGENT_TEAM_COMPLETION_TYPE,
-					content: [
-						`Agent Team delta ${member.team}: ${label} failed; state=${changedStatus ?? member.status}; recovery is explicit and the prompt was not replayed.`,
-						delta ? `Team counts: ${Object.entries(delta.counts).map(([status, count]) => `${status}=${count}`).join(", ")}` : undefined,
-						`Error: ${message}`,
-					].filter(Boolean).join("\n"),
-					display: true,
-					details: delta ? { delta, error: message } : { target, error: message },
+			const content = [
+				`Agent Team delta ${member.team}: ${label} failed; state=${changedStatus ?? member.status}; recovery is explicit and the prompt was not replayed.`,
+				delta ? `Team counts: ${Object.entries(delta.counts).map(([status, count]) => `${status}=${count}`).join(", ")}` : undefined,
+				`Error: ${message}`,
+			].filter(Boolean).join("\n");
+			const details = delta ? { delta, error: message } : { target, error: message };
+			const capturedMemberStatus = member.status;
+			this.queueParentCompletion(ctx, content, details, {
+				signature: target
+					? `failure:${member.team}:${target.type}:${target.id}:${capturedAttempt ?? ""}:${changedStatus ?? ""}:${message}`
+					: `failure:${member.team}:${member.id}:${capturedMemberStatus}:${message}`,
+				revalidate: () => {
+					const live = this.state.teams[member.team];
+					if (!live) return undefined;
+					const liveMember = live.members[member.id];
+					if (!liveMember || liveMember.status === "STOPPED") return undefined;
+					if (target) {
+						if (changedStatus !== undefined && this.targetStatus(live, target.type, target.id) !== changedStatus) {
+							return undefined;
+						}
+						if (capturedAttempt !== undefined && this.targetAttempt(live, target.type, target.id) !== capturedAttempt) {
+							return undefined;
+						}
+					} else if (liveMember.status !== capturedMemberStatus) {
+						return undefined;
+					}
+					return { content, details };
 				},
-				{ triggerTurn: true, deliverAs: "followUp" },
-			);
+			});
 		} catch {
 			// never break member finalization
 		}
@@ -5607,7 +6036,10 @@ export class TeamRuntime {
 		ctx: RuntimeContext,
 		note?: string,
 	): RuntimeToolResult {
-		if (result) return this.resultsResponse("wait", [result], ctx);
+		if (result) {
+			this.collectedBackgroundResults.add(result);
+			return this.resultsResponse("wait", [result], ctx);
+		}
 		const member = this.state.teams[teamId]?.members[id];
 		const text = member
 			? `${teamId}/${id} ${member.status}${note ? ` (${note})` : ""} session=${member.sessionId}${
