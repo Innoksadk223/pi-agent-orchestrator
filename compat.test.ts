@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { PiCompatibilityAdapter, type AdapterOverrides, type RpcClientLike } from "./compat.ts";
+import { memberSessionDir, PiCompatibilityAdapter, type AdapterOverrides, type RpcClientLike } from "./compat.ts";
 
 // 能力发现默认读真实 agent 目录；契约测试指向不存在的目录以保持确定性。
 const NO_CAPABILITIES = { agentDir: "/nonexistent/pi-agent-team-test-agent-dir" };
@@ -88,6 +88,33 @@ test("createMemberClient passes --session-id only when that session file already
 	const first = await adapter.createMemberClient({ ...BASE_MEMBER, sessionId: "fresh-id" });
 	assert.equal(first.restored, false);
 	assert.ok(!calls[1].args.includes("--session-id"));
+});
+
+test("createMemberClient keeps member sessions out of the project session dir", async () => {
+	let args: string[] = [];
+	let probed: { cwd: string; sessionDir?: string } | undefined;
+	const adapter = new PiCompatibilityAdapter({
+		version: "1.4.0",
+		cliPath: "/fake/pi",
+		capabilityOptions: NO_CAPABILITIES,
+		factory: (options) => {
+			args = options.args ?? [];
+			return fakeClient();
+		},
+		listSessions: async (cwd, sessionDir) => {
+			probed = { cwd, sessionDir };
+			return [];
+		},
+	});
+	const handle = await adapter.createMemberClient({ ...BASE_MEMBER, cwd: "/tmp/project", sessionId: "s1" });
+	const dir = args[args.indexOf("--session-dir") + 1] ?? "";
+	// Alma 拿 cwd 会话目录里最近写入的会话当窗格会话；成员会话必须落在别处。
+	assert.ok(dir.includes("agent-team-sessions"), `unexpected session dir: ${dir}`);
+	assert.ok(!dir.startsWith("/tmp/project"), "member sessions must not sit under the project cwd");
+	assert.equal(dir, memberSessionDir("/tmp/project"));
+	assert.equal(probed?.sessionDir, dir, "resume probe must look in the same dir");
+	assert.equal(probed?.cwd, "/tmp/project");
+	await handle.cleanupPrompt();
 });
 
 test("createMemberClient probe failure falls back to first launch (no warning path)", async () => {

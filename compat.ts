@@ -1,5 +1,5 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import * as PiCore from "@earendil-works/pi-coding-agent";
@@ -100,6 +100,16 @@ const PANE_IDENTITY_OFF: Record<string, undefined> = {
 };
 
 /**
+ * 成员会话单独存放。pi 默认把会话写进 ~/.pi/agent/sessions/<cwd>/，Alma 会给 herdr 窗格
+ * 取该目录里「窗格启动之后最近写入」的会话当窗格会话；成员会话混在里面，窗格就跳到成员
+ * 对话（连对话内容一起变）。路径按 cwd 固定，配合 --session-id 仍能恢复同一个会话文件。
+ */
+export function memberSessionDir(cwd: string): string {
+	const encoded = `--${cwd.replace(/^[/\\]+|[/\\]+$/g, "").replace(/[/\\]+/g, "-")}--`;
+	return join(homedir(), ".pi", "agent", "agent-team-sessions", encoded);
+}
+
+/**
  * 成员聊天板通道：父进程本机入口 + 该成员专属临时令牌 + 成员扩展的绝对路径。
  * 由 runtime 在启动 child 前签发；没有通道时成员照常工作，只是不能用 team_chat。
  */
@@ -161,7 +171,7 @@ export interface AdapterOverrides {
 	factory?: RpcClientFactory | null;
 	cliPath?: string;
 	// session existence probe override (defaults to the real SessionManager.list)
-	listSessions?: ((cwd: string) => Promise<Array<{ id: string }>>) | null;
+	listSessions?: ((cwd: string, sessionDir?: string) => Promise<Array<{ id: string }>>) | null;
 	// member capability discovery; tests point agentDir at a temporary directory
 	capabilityOptions?: CapabilityLoadOptions;
 }
@@ -188,12 +198,12 @@ function defaultFactory(): RpcClientFactory | undefined {
 	return typeof Constructor === "function" ? (options) => new Constructor(options) : undefined;
 }
 
-function defaultListSessions(): (cwd: string) => Promise<Array<{ id: string }>> | undefined {
+function defaultListSessions(): ((cwd: string, sessionDir?: string) => Promise<Array<{ id: string }>>) | undefined {
 	const SessionManager = (PiCore as Record<string, unknown>).SessionManager as
 		| { list(cwd: string, sessionDir?: string): Promise<Array<{ id: string }>> }
 		| undefined;
 	return typeof SessionManager?.list === "function"
-		? (cwd) => SessionManager.list(cwd)
+		? (cwd, sessionDir) => SessionManager.list(cwd, sessionDir)
 		: undefined;
 }
 
@@ -202,7 +212,7 @@ export class PiCompatibilityAdapter {
 	private readonly getPackageDir: (() => string) | undefined;
 	private readonly factory: RpcClientFactory | undefined;
 	private readonly fixedCliPath: string | undefined;
-	private readonly listSessions: ((cwd: string) => Promise<Array<{ id: string }>>) | undefined;
+	private readonly listSessions: ((cwd: string, sessionDir?: string) => Promise<Array<{ id: string }>>) | undefined;
 	private readonly capabilityOptions: CapabilityLoadOptions;
 	private cachedCliPath: string | undefined;
 	private doctorPassedForVersion: string | undefined;
@@ -406,13 +416,19 @@ export class PiCompatibilityAdapter {
 		try {
 			if (!this.factory) throw new CompatibilityError(this.failure("RPC_CLIENT_MISSING", "RpcClient is unavailable."));
 			const restored = await this.sessionExists(member.cwd, member.sessionId);
-			// Only pass --session-id when a session file for that id already exists under
-			// the member's cwd. Passing a fresh id makes the pi CLI print a stderr warning
+			// Only pass --session-id when a session file for that id already exists in the
+			// member session dir. Passing a fresh id makes the pi CLI print a stderr warning
 			// ("No project session found with id '...'; creating a new session with that id.")
 			// which the RpcClient forwards verbatim into the main Pi's terminal (TUI noise
 			// next to the prompt input). On first launch pi assigns the id; the runtime
 			// adopts the reported id (see ensureClient) so later runs resume that session.
-			const args = [...(restored ? ["--session-id", member.sessionId] : []), "--thinking", member.thinking];
+			const args = [
+				...(restored ? ["--session-id", member.sessionId] : []),
+				"--thinking",
+				member.thinking,
+				"--session-dir",
+				memberSessionDir(member.cwd),
+			];
 			const capabilities = await this.memberCapabilities();
 			// 显式工具白名单在启动时追加聊天板工具:不改持久化的角色书/工具配置(configHash 不变),
 			// 也不扩大成员原有授权(team_chat 不是写工具)。
@@ -480,17 +496,17 @@ export class PiCompatibilityAdapter {
 	}
 
 	/**
-	 * Whether a session file for sessionId already exists under cwd (default session
-	 * dir). Best-effort: a probe failure falls back to "not restored", which still
+	 * Whether a session file for sessionId already exists in the member session dir
+	 * for cwd. Best-effort: a probe failure falls back to "not restored", which still
 	 * avoids the stderr warning (pi then assigns a fresh id) at the cost of a new
-	 * session. A custom sessionDir setting can also break the match; same fallback.
+	 * session.
 	 */
 	private async sessionExists(cwd: string, sessionId: string): Promise<boolean> {
 		if (!sessionId) return false;
 		const list = this.listSessions;
 		if (!list) return false;
 		try {
-			const sessions = await list(cwd);
+			const sessions = await list(cwd, memberSessionDir(cwd));
 			return sessions.some((session) => session.id === sessionId);
 		} catch {
 			return false;
