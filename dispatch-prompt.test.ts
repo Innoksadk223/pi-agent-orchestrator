@@ -609,7 +609,8 @@ test("all three report envelopes carry the summary rule and keep the existing ev
 	}
 	// 首轮派发时通道尚未报错，必定包含新版聊天板引导（worktree 含中文路径时后续轮次因 channelExtensionPath 编码失败会省略 CHANNEL_PUSH_LINE）。
 	assert.match(prompts.execution, /交活只写进 <report>，不在聊天板发交活帖/u);
-	assert.match(prompts.execution, /只有卡住、需要 Leader 拍板时才 @leader/u);
+	assert.match(prompts.execution, /不要等 Leader 传话/u);
+	assert.match(prompts.execution, /只在必须由 Leader 裁决、扩大权限或需请用户决定时才 @leader/u);
 	// status 只属于 execution，verdict/<fix> 只属于 review；execution/expert 模板不放 request 示例行，避免小模型照抄成假请求。
 	assert.match(prompts.execution, /^status: SUBMITTED$/mu);
 	assert.match(prompts.execution, /^evidence: 小说\/x\/运行\/ch010\.draft\.md:1$/mu);

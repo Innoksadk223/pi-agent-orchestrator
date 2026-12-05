@@ -718,3 +718,127 @@ test("同一次 settled 增量重复入队只推送一次", async () => {
 		}
 	});
 });
+
+// ---------------------------------------------------------------------------
+// (7) 聊天回合中实时 steer、忙/满槽后空闲自动补拉、看板 QUEUED 自动销账
+// ---------------------------------------------------------------------------
+
+test("a mention sent while the target is already in a chat turn is steered directly into that chat turn", async () => {
+	await withPeerExtension(async () => {
+		const { runtime, compatibility, ctx } = await registered();
+		compatibility.outputsByMember["coder-a"] = [executionReport("task-a"), "收到两条消息一起答"];
+		compatibility.outputsByMember["coder-b"] = [executionReport("task-b")];
+		try {
+			await runtime.execute({ action: "run", taskId: "task-a", background: false }, ctx);
+			await runtime.execute({ action: "run", taskId: "task-b", background: false }, ctx);
+
+			// 让 coder-a 的聊天回合停住不结算，再发第二条 @coder-a。
+			compatibility.client("coder-a").blockUntilIdle();
+			const first = await post(peerOf(compatibility, "coder-b"), { action: "post", text: "@coder-a 第一条" });
+			assert.match(first.body.text, /coder-a: 空闲，已起一轮聊天回合/u);
+			await waitFor(() => teamOf(runtime).members["coder-a"].status === "RUNNING", "coder-a in chat turn");
+
+			const second = await post(peerOf(compatibility, "coder-b"), { action: "post", text: "@coder-a 第二条补一句" });
+			assert.equal(second.status, 200);
+			assert.match(second.body.text, /coder-a: 正在工作，帖已注入其当前回合/u, "聊天回合中也能直接 steer");
+			assert.match(compatibility.client("coder-a").steerCalls.at(-1) ?? "", /第二条补一句/u);
+			assert.equal(teamOf(runtime).members["coder-a"].channelCursor, second.body.data.seq, "steer 后游标推进到最新帖");
+
+			compatibility.client("coder-a").completeIdle();
+			await waitFor(() => teamOf(runtime).members["coder-a"].status !== "RUNNING", "coder-a chat settled");
+		} finally {
+			await runtime.shutdown(ctx);
+		}
+	});
+});
+
+function stubDashboard(published: Array<{ id: string; from: string; to: string; status: string }>) {
+	return {
+		publishCommunication: (message: any) => published.push({ id: message.id, from: message.from, to: message.to, status: message.status }),
+		publishChannel: () => undefined,
+		setCommunicationPhase: () => undefined,
+		updateMember: () => undefined,
+		openMember: async () => ({ write: () => undefined }),
+		writeMemberEvent: () => undefined,
+		closeMember: async () => undefined,
+		shutdown: async () => undefined,
+	};
+}
+
+test("a mention queued while concurrency is full auto-drains when a slot frees and clears dashboard QUEUED state", async () => {
+	await withPeerExtension(async () => {
+		const published: Array<{ id: string; from: string; to: string; status: string }> = [];
+		const compatibility = new FakeCompatibility();
+		const runtime = new TeamRuntime(compatibility, () => NOW);
+		(runtime as any).dashboard = stubDashboard(published);
+		const ctx = context();
+		execFileSync("git", ["init", "-q"], { cwd: ctx.cwd });
+		await runtime.execute({ action: "set-auto", auto: true }, ctx);
+		await runtime.execute({ action: "plan", plan: PLAN }, ctx);
+		compatibility.outputsByMember["coder-a"] = [executionReport("task-a"), "补拉后我已回复"];
+		compatibility.outputsByMember["coder-b"] = [executionReport("task-b")];
+		try {
+			await runtime.execute({ action: "run", taskId: "task-a", background: false }, ctx);
+			await runtime.execute({ action: "run", taskId: "task-b", background: false }, ctx);
+
+			// 模拟并发槽已满（占满 4 个槽），触发 queued 入队。
+			const fakeSlots = ["s1", "s2", "s3", "s4"];
+			for (const slot of fakeSlots) (runtime as any).active.add(slot);
+			const sent = await post(peerOf(compatibility, "coder-b"), { action: "post", text: "@coder-a 并发满时发给你" });
+			assert.equal(sent.status, 200);
+			assert.match(sent.body.text, /空闲后会自动拉起聊天回合/u);
+			const postId = sent.body.data.id as string;
+			const commId = `channel:${postId}:coder-a`;
+			assert.equal(published.filter((m) => m.id === commId).at(-1)?.status, "QUEUED", "看板先记为 QUEUED");
+
+			// 腾出槽位并触发一次 drain（模拟其他成员回合结束释放槽位）。
+			for (const slot of fakeSlots) (runtime as any).active.delete(slot);
+			(runtime as any).drainPendingChatMentions(ctx, (runtime as any).branchEpoch);
+
+			await waitFor(() => channelOf(runtime).some((p) => p.kind === "answer" && p.from === "coder-a"), "drained chat turn answer");
+			const finalStatuses = published.filter((m) => m.id === commId).map((m) => m.status);
+			assert.equal(finalStatuses[0], "QUEUED", "看板先记为 QUEUED");
+			assert.equal(finalStatuses.at(-1), "ACCEPTED", "补拉拉起聊天回合后转为 ACCEPTED，不再永久挂 QUEUED");
+		} finally {
+			await runtime.shutdown(ctx);
+		}
+	});
+});
+
+test("queued dashboard communication settles to DELIVERED once the receiver reads up to that seq on a later chat turn or dispatch", async () => {
+	await withPeerExtension(async () => {
+		const published: Array<{ id: string; from: string; to: string; status: string }> = [];
+		const compatibility = new FakeCompatibility();
+		const runtime = new TeamRuntime(compatibility, () => NOW);
+		(runtime as any).dashboard = stubDashboard(published);
+		const ctx = context();
+		execFileSync("git", ["init", "-q"], { cwd: ctx.cwd });
+		await runtime.execute({ action: "set-auto", auto: true }, ctx);
+		await runtime.execute({ action: "plan", plan: PLAN }, ctx);
+		compatibility.outputsByMember["coder-a"] = [executionReport("task-a"), "两封都看到了"];
+		compatibility.outputsByMember["coder-b"] = [executionReport("task-b")];
+		try {
+			await runtime.execute({ action: "run", taskId: "task-a", background: false }, ctx);
+			await runtime.execute({ action: "run", taskId: "task-b", background: false }, ctx);
+
+			// 连续两条 @coder-a 都在满槽时入队：第一条被第二条覆盖在 pendingChatMentions 中，
+			// 但两条都在看板上记成了 QUEUED；当 coder-a 跑一次聊天回合把两条一并读完，两条 QUEUED 都应销账。
+			for (const slot of ["s1", "s2", "s3", "s4"]) (runtime as any).active.add(slot);
+			const p1 = await post(peerOf(compatibility, "coder-b"), { action: "post", text: "@coder-a 第一封排队帖" });
+			const p2 = await post(peerOf(compatibility, "coder-b"), { action: "post", text: "@coder-a 第二封排队帖" });
+			const id1 = `channel:${p1.body.data.id}:coder-a`;
+			const id2 = `channel:${p2.body.data.id}:coder-a`;
+			assert.equal(published.filter((m) => m.id === id1).at(-1)?.status, "QUEUED");
+			assert.equal(published.filter((m) => m.id === id2).at(-1)?.status, "QUEUED");
+
+			for (const slot of ["s1", "s2", "s3", "s4"]) (runtime as any).active.delete(slot);
+			(runtime as any).drainPendingChatMentions(ctx, (runtime as any).branchEpoch);
+
+			await waitFor(() => channelOf(runtime).some((p) => p.kind === "answer" && p.from === "coder-a"), "both posts drained");
+			assert.equal(published.filter((m) => m.id === id1).at(-1)?.status, "DELIVERED", "第一封排队帖随游标推进销账为 DELIVERED");
+			assert.equal(published.filter((m) => m.id === id2).at(-1)?.status, "ACCEPTED", "第二封排队帖在补拉时转为 ACCEPTED，两者均脱离 QUEUED");
+		} finally {
+			await runtime.shutdown(ctx);
+		}
+	});
+});

@@ -81,7 +81,7 @@ export const CONSULT_SUMMARY_MAX_CHARS = 2000;
 const WAKE_OUTCOMES: Record<string, string> = {
 	steered: "正在工作，帖已注入其当前回合",
 	"chat-started": "空闲，已起一轮聊天回合",
-	queued: "当前不可唤醒，留待下次派发按游标补读",
+	queued: "当前正在忙或并发已满，空闲后会自动拉起聊天回合",
 	"leader-notified": "已登记为 OPEN 请求并通知 Leader",
 };
 // Member health 渐进告警阈值的固定公开契约:只评估等级并留下原因,
@@ -1446,10 +1446,10 @@ export function memberTextForPrompt(text: string): string {
 
 /**
  * 每一份成员派发正文里的唯一一句「用板交流」：三处派发与精简续跑共用这一行，
- * 明确交活只走 <report>、不发交活帖，聊天板用于队友协作，只有卡住需要 Leader 拍板时才 @leader。
+ * 明确队友间自行协作对齐、不让 Leader 传话，只在必须由 Leader 拍板或请用户决定时 @leader。
  */
 const CHANNEL_PUSH_LINE =
-	"交活只写进 <report>，不在聊天板发交活帖；聊天板用来和队友协作，要谁回应就 @成员id；只有卡住、需要 Leader 拍板时才 @leader。执行途中照常用板、主动 @：需要队友的信息或确认、或你的改动会牵动队友，就当场 team_chat action=post 并 @他，不等对方来问——对方在干活时这条 @ 会立刻送到，空闲时会起一轮聊天回合。";
+	"交活只写进 <report>，不在聊天板发交活帖；队友间的信息、口径、接口或分歧直接用 team_chat action=post 并 @成员id 自行对齐，不要等 Leader 传话——对方在跑会实时收到，忙时也会排队等它空闲后自动拉起。只在必须由 Leader 裁决、扩大权限或需请用户决定时才 @leader。";
 
 /**
  * 聊天板注入块：游标之后未读的一批帖子，逐条按引用块送进提示词。
@@ -1489,9 +1489,9 @@ function chatTurnPrompt(
 	return [
 		`聊天回合：${trigger.from} 在团队共享聊天板上 @ 了你（帖子 #${trigger.seq}）。`,
 		"这是交流，不是派发：不要输出报告信封，不要改任务状态/attempt/ownership，也不要写 output.md。",
-		`需要全队知道的事用 team_chat action=post 发到板上（正文里的 @成员id 会唤醒对方，@all 只有 Leader 能用）；本轮最多 ${MAX_POSTS_PER_TURN} 帖。`,
+		`需要继续跟队友对齐或要对方回应时，直接用 team_chat action=post 并 @成员id（@all 只有 Leader 能用）；本轮最多 ${MAX_POSTS_PER_TURN} 帖。只在必须由 Leader 裁决或请用户决定时才 @leader。`,
 		channelInjectionBlock(posts, selfId, remaining),
-		"如果本轮没有要发的帖，你的最后一段回复会作为一条 answer 帖入板；提问的队友还在干活时会直接收到。",
+		"如果只需收口回答，不发帖即可——你的最后一段回复会作为 answer 帖入板，但不会再唤醒对方。",
 	].filter(Boolean).join("\n\n");
 }
 
@@ -2369,6 +2369,13 @@ export class TeamRuntime {
 	private channelBridgeStarting?: Promise<ChannelBridge>;
 	private channelError?: string;
 	private readonly chatTurns = new Map<string, string>();
+	// 被 @ 但当时不可立即唤醒（正忙聊天回合/启动中/并发槽满）的待补拉队列：
+	// 按 memberKey 保留最新一条触发帖，等槽位释放且对方空闲时自动补拉一轮聊天回合。
+	private readonly pendingChatMentions = new Map<string, { teamId: string; memberId: string; trigger: ChannelPost }>();
+	// 看板里仍处于 QUEUED 的聊天板提及：按 memberKey 记录已发成 QUEUED 的帖子，
+	// 只要该成员的 channelCursor 追平/超过对应 seq，或成员停/删，就把这些 QUEUED 线改写成 DELIVERED/CANCELED，
+	// 避免看板永远挂着旧的「留言 · 排队」虚线和虚高排队计数。
+	private readonly queuedDashboardPosts = new Map<string, Map<number, ChannelPost>>();
 	// 成员发帖由 child 异步发起；用最近一次工具调用的上下文持久化与通知。
 	private chatCtx?: RuntimeContext;
 	private readonly compatibility: CompatibilityPort;
@@ -2457,6 +2464,8 @@ export class TeamRuntime {
 		// 旧 child 的聊天板凭据全部作废(进程可能已不在本会话内)。
 		this.channelBridge?.revokeAll();
 		this.chatTurns.clear();
+		this.pendingChatMentions.clear();
+		this.queuedDashboardPosts.clear();
 		// 停止结果只在 Promise 里报告，不阻塞状态恢复；失败不再被静默吞掉。
 		const stops = Promise.all(
 			clients.map(async ([key, client]): Promise<BranchClientStop> => {
@@ -3273,7 +3282,10 @@ export class TeamRuntime {
 	 */
 	private resolveInjected(team: TeamRecord, memberId: string, channelSeq: number | undefined, requestIds: string[] | undefined): void {
 		const member = team.members[memberId];
-		if (member && channelSeq !== undefined) member.channelCursor = Math.max(member.channelCursor ?? 0, channelSeq);
+		if (member && channelSeq !== undefined) {
+			member.channelCursor = Math.max(member.channelCursor ?? 0, channelSeq);
+			this.settleQueuedPostCommunications(team, memberId, member.channelCursor, "DELIVERED");
+		}
 		if (requestIds?.length) {
 			for (const request of team.pendingRequests) {
 				if (requestIds.includes(request.id) && request.status === "ANSWERED") {
@@ -3508,7 +3520,8 @@ export class TeamRuntime {
 		if (!receiver) return "queued";
 		const key = memberKey(team.id, memberId);
 		const client = this.clients.get(key);
-		if (this.runTargets.has(key) && this.active.has(key) && client?.steer) {
+		// 运行中（无论是执行任务还是聊天回合）都可以直接 steer 注入，不必丢进 queued 等 Leader 重派。
+		if (this.active.has(key) && (this.runTargets.has(key) || this.chatTurns.has(key)) && client?.steer) {
 			// 归因账只记到「本次真正交给 steer 的那条控制记录」上。
 			const control = this.runControls.get(key);
 			// 把游标之后的连续未读连同触发帖一起投递，游标只推到连续水位，避免跳过早先未读帖。
@@ -3521,35 +3534,112 @@ export class TeamRuntime {
 					for (const item of batch) control.injectedIds.add(item.id);
 				}
 				// 只推进到连续已送达的水位；若中间跨过窗口，留待下次补读，不跳过未送出的帖。
-				if (tail.seq !== undefined) receiver.channelCursor = Math.max(receiver.channelCursor ?? 0, tail.seq);
+				if (tail.seq !== undefined) {
+					receiver.channelCursor = Math.max(receiver.channelCursor ?? 0, tail.seq);
+					this.settleQueuedPostCommunications(team, memberId, receiver.channelCursor, "DELIVERED");
+				}
+				this.pendingChatMentions.delete(key);
 				this.publishPostCommunication(team, post, memberId, "steered");
 				return "steered";
 			} catch {
-				// 未接受则保持未读（接收者下一次显式派发仍会读到），不在这里重试。
+				// 未接受则保持未读（接收者空闲后补拉，或下一次显式派发仍会读到），不在这里重试。
 			}
 		}
 		if (branchEpoch !== this.branchEpoch) return "queued";
 		if (!steerOnly && this.chatEligible(team, receiver, key) && this.active.size < MAX_CONCURRENCY) {
+			this.pendingChatMentions.delete(key);
 			void this.runChatTurn(team.id, receiver, post, ctx);
 			this.publishPostCommunication(team, post, memberId, "chat-started");
 			return "chat-started";
+		}
+		if (!steerOnly && !this.manualPauseFor(team, receiver.id) && receiver.status !== "STOPPED") {
+			this.pendingChatMentions.set(key, { teamId: team.id, memberId, trigger: post });
 		}
 		this.publishPostCommunication(team, post, memberId, "queued");
 		return "queued";
 	}
 
 	/**
+	 * 槽位释放后补拉待唤醒的 @：同一时间可能有多人在聊或并发已满，某人结束回合释放槽位后，
+	 * 把之前排队的 @ 按入队顺序拉起聊天回合（已由 steer 或派发读过的跳过，被人为暂停/停止的清除）。
+	 */
+	private drainPendingChatMentions(ctx: RuntimeContext | undefined, branchEpoch: number): void {
+		if (!ctx || branchEpoch !== this.branchEpoch || this.pendingChatMentions.size === 0) return;
+		for (const [key, pending] of [...this.pendingChatMentions.entries()]) {
+			if (this.active.size >= MAX_CONCURRENCY) break;
+			const team = this.state.teams[pending.teamId];
+			const receiver = team?.members[pending.memberId];
+			if (!team || !receiver || receiver.status === "STOPPED" || this.manualPauseFor(team, receiver.id)) {
+				this.pendingChatMentions.delete(key);
+				continue;
+			}
+			// 已通过 steer 或显式派发读过该触发帖：无需补拉。
+			if ((receiver.channelCursor ?? 0) >= pending.trigger.seq) {
+				this.pendingChatMentions.delete(key);
+				continue;
+			}
+			if (!this.chatEligible(team, receiver, key)) continue;
+			this.pendingChatMentions.delete(key);
+			void this.runChatTurn(team.id, receiver, pending.trigger, ctx);
+			this.publishPostCommunication(team, pending.trigger, receiver.id, "chat-started");
+		}
+	}
+
+	/**
 	 * 看板连线：一条带提及的帖对应一条 from→to 的通信记录，状态跟着投递结果走。
 	 * 只画类型与状态，正文永远不进这张图（正文只在群聊视图里出现）。
+	 * QUEUED 状态登记到 queuedDashboardPosts；后续接收者读到该 seq 或停止时自动销账。
 	 */
 	private publishPostCommunication(team: TeamRecord, post: ChannelPost, memberId: string, outcome: string): void {
+		const key = memberKey(team.id, memberId);
+		const status: DashboardCommunication["status"] =
+			outcome === "steered" ? "DELIVERED" : outcome === "chat-started" ? "ACCEPTED" : "QUEUED";
+		if (status === "QUEUED") {
+			let posts = this.queuedDashboardPosts.get(key);
+			if (!posts) {
+				posts = new Map();
+				this.queuedDashboardPosts.set(key, posts);
+			}
+			posts.set(post.seq, post);
+		} else {
+			const posts = this.queuedDashboardPosts.get(key);
+			posts?.delete(post.seq);
+			if (posts && posts.size === 0) this.queuedDashboardPosts.delete(key);
+		}
 		this.publishDashboardCommunication(team.id, {
 			id: `channel:${post.id}:${memberId}`,
 			from: post.from,
 			to: memberId,
 			kind: "message",
-			status: outcome === "steered" ? "DELIVERED" : outcome === "chat-started" ? "ACCEPTED" : "QUEUED",
+			status,
 		});
+	}
+
+	/**
+	 * 把已送达（游标追平 seq）或已取消（成员被 stop/kill）的 QUEUED 看板连线改写成终态，
+	 * 让协作图上的「留言 · 排队」虚线和排队计数按正常窗口淡出清零。
+	 */
+	private settleQueuedPostCommunications(
+		team: TeamRecord,
+		memberId: string,
+		upToSeq: number,
+		status: "DELIVERED" | "CANCELED",
+	): void {
+		const key = memberKey(team.id, memberId);
+		const posts = this.queuedDashboardPosts.get(key);
+		if (!posts || posts.size === 0) return;
+		for (const [seq, post] of [...posts.entries()]) {
+			if (seq > upToSeq) continue;
+			posts.delete(seq);
+			this.publishDashboardCommunication(team.id, {
+				id: `channel:${post.id}:${memberId}`,
+				from: post.from,
+				to: memberId,
+				kind: "message",
+				status,
+			});
+		}
+		if (posts.size === 0) this.queuedDashboardPosts.delete(key);
 	}
 
 	/**
@@ -3800,6 +3890,8 @@ export class TeamRuntime {
 			} catch {
 				// 只读状态/落盘失败不得影响成员下次工作。
 			}
+			// 槽位已归还：若刚才有其他人（或自己）因正忙/并发满没拉起聊天回合，现在顺手补拉。
+			if (!interrupted) this.drainPendingChatMentions(this.chatCtx ?? ctx, branchEpoch);
 		}
 	}
 
@@ -4294,6 +4386,8 @@ export class TeamRuntime {
 		this.parentCompletionQueues.clear();
 		this.queuedParentCompletions = 0;
 		this.chatTurns.clear();
+		this.pendingChatMentions.clear();
+		this.queuedDashboardPosts.clear();
 		// 关闭本机聊天板服务并作废所有子进程令牌（进程退出后端口与连接一起释放）。
 		const bridge = this.channelBridge;
 		this.channelBridge = undefined;
@@ -5107,8 +5201,11 @@ export class TeamRuntime {
 		} finally {
 			settleWait.cancel();
 			onComplete();
-			// active slot 已释放：重置按钮可用性（软停后的可续状态由停/续入口单独推送）。
-			if (branchEpoch === this.branchEpoch) this.pushMemberControl(teamId, member.id);
+			// active slot 已释放：重置按钮可用性（软停后的可续状态由停/续入口单独推送），并补拉排队的 @。
+			if (branchEpoch === this.branchEpoch) {
+				this.pushMemberControl(teamId, member.id);
+				if (!interrupted()) this.drainPendingChatMentions(this.chatCtx ?? ctx, branchEpoch);
+			}
 		}
 	}
 
@@ -5607,6 +5704,7 @@ export class TeamRuntime {
 		await Promise.allSettled(
 			targets.map(async (member) => {
 				const key = memberKey(teamId, member.id);
+				this.pendingChatMentions.delete(key);
 				// Only an accepted run has a control to interrupt; a member with no live
 				// run keeps its current status (a prompt-less member cannot be aborted).
 				const control = this.runControls.get(key);
@@ -5642,6 +5740,9 @@ export class TeamRuntime {
 		await Promise.allSettled(
 			targets.map(async (member) => {
 				const key = memberKey(teamId, member.id);
+				this.pendingChatMentions.delete(key);
+				const team = this.state.teams[teamId];
+				if (team) this.settleQueuedPostCommunications(team, member.id, Number.POSITIVE_INFINITY, "CANCELED");
 				const target = this.runTargets.get(key);
 				// Mark STOPPED before interrupting so a racing finalization observes the
 				// terminal status (and skips rewrites/resurrection); re-asserted after
@@ -6113,6 +6214,7 @@ export class TeamRuntime {
 		const target = this.runTargets.get(key);
 		if (control && !target && this.chatTurns.has(key)) {
 			// 只停止真实通信回合，不能把旧工作目标伪装成可继续任务。
+			this.pendingChatMentions.delete(key);
 			control.stop();
 			await control.completed;
 			this.persist(ctx);
