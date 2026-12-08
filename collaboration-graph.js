@@ -859,6 +859,12 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 		}
 		function restoreCommunications(list) { if (destroyed) return; stopBursts(); messages.clear(); (Array.isArray(list) ? list : []).slice(-MAX_MESSAGES).forEach(function (raw) { var m = putMessage(raw); if (m && SENT[m.status]) seen.add(m.id); }); trimMessages(); renderEdges(); renderStats(); }
 		function removeCommunications(ids) { if (destroyed) return; (Array.isArray(ids) ? ids : []).forEach(function (id) { messages.delete(id); }); renderEdges(); renderStats(); }
+		function removeNode(key) {
+			var n = nodes.get(key);
+			if (!n) return;
+			[n.element, n.base, n.portStart, n.portEnd, n.flow, n.flowGlow, n.flowHead].forEach(function (el) { if (el) el.remove(); });
+			nodes.delete(key);
+		}
 		function update(list, selectedKey) {
 			if (destroyed) return;
 			var keys = new Set();
@@ -873,15 +879,14 @@ button.cg-node:active { background:rgb(255 255 255 / .66); }
 					hiddenCount++;
 					var teamKey = String(raw.team || "default");
 					hiddenTeams.set(teamKey, (hiddenTeams.get(teamKey) || 0) + 1);
-					var gone = nodes.get(key);
-					if (gone) { gone.element.remove(); if (gone.base) gone.base.remove(); if (gone.portStart) gone.portStart.remove(); if (gone.portEnd) gone.portEnd.remove(); if (gone.flow) gone.flow.remove(); if (gone.flowGlow) gone.flowGlow.remove(); if (gone.flowHead) gone.flowHead.remove(); nodes.delete(key); }
+					removeNode(key);
 					return;
 				}
 				var n = nodes.get(key);
 				if (!n) { n = makeNode(key, false); nodes.set(key, n); }
 				updateNode(n, raw);
 			});
-			nodes.forEach(function (n, key) { if (!keys.has(key)) { n.element.remove(); if (n.base) n.base.remove(); if (n.portStart) n.portStart.remove(); if (n.portEnd) n.portEnd.remove(); if (n.flow) n.flow.remove(); if (n.flowGlow) n.flowGlow.remove(); if (n.flowHead) n.flowHead.remove(); nodes.delete(key); } });
+			nodes.forEach(function (n, key) { if (!keys.has(key)) removeNode(key); });
 			if (arguments.length > 1) selected = nodes.has(selectedKey) ? selectedKey : null;
 			else if (!nodes.has(selected)) selected = null;
 			empty.hidden = nodes.size > 0 || hiddenCount > 0;

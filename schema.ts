@@ -82,7 +82,7 @@ export const AgentTeamParams = Type.Object(
 	{
 		action: StringEnum([
 			"plan", "run", "parallel", "review", "verify", "expert", "consult", "wait", "status", "stop", "kill", "cancel",
-			"close", "set-model", "set-auto", "steer", "pause", "resume", "answer-request", "resolve-request",
+			"close", "set-model", "set-auto", "drive", "steer", "pause", "resume", "answer-request", "resolve-request",
 			"post", "read",
 		] as const),
 		team: Type.Optional(Id),
@@ -92,19 +92,19 @@ export const AgentTeamParams = Type.Object(
 		validateOnly: Type.Optional(Type.Boolean()),
 		taskId: Type.Optional({
 			...Id,
-			description: "run/pause: the task. resume: taskId/reviewRoundId/expertRoundId.",
+			description: "run/pause: the task; resume: a target id.",
 		}),
 		taskIds: Type.Optional(Type.Array(Id, { minItems: 1, maxItems: MAX_PARALLEL_TASKS, uniqueItems: true })),
 		reviewRoundId: Type.Optional({
 			...Id,
-			description: "review: new round id. resume: re-runs that BLOCKED round.",
+			description: "review: new round id.",
 		}),
 		// Leader 直审：只对 SUBMITTED 任务生效，fixPrompt 仅在 FIX_REQUIRED 时必填。
 		verdict: Type.Optional(StringEnum(["VERIFIED", "FIX_REQUIRED"] as const)),
 		fixPrompt: Type.Optional(Prompt),
 		expertRoundId: Type.Optional({
 			...Id,
-			description: "expert: new round id. consult: optional. resume: re-runs that BLOCKED round.",
+			description: "expert: new round id; consult: optional.",
 		}),
 		expertId: Type.Optional(Id),
 		objective: Type.Optional(Prompt),
@@ -115,6 +115,8 @@ export const AgentTeamParams = Type.Object(
 			Type.Integer({ minimum: 1000, description: "wait: 等待上限，单位毫秒（>= 1000）。" }),
 		),
 		auto: Type.Optional(Type.Boolean()),
+		// drive: 团队级自动推进开关。taskIds 对 verify 是批量验收。
+		on: Type.Optional(Type.Boolean({ description: "drive: enable automatic dispatch." })),
 		message: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_POST_TEXT_CHARS })),
 		requestId: Type.Optional(RequestId),
 		answer: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),

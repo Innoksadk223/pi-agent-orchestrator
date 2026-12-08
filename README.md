@@ -1,6 +1,6 @@
 # Pi Agent Orchestrator
 
-`agent_team` 是主 Pi 的轻量协作控制面。主 Pi 始终是唯一 Leader；runtime 只持久化事实、传递 settled 结果，并执行成员授权、DAG 依赖、成员忙闲和 owned-path 冲突约束。它不自动选专家、创建任务或派发下一节点。
+`agent_team` 是主 Pi 的轻量协作控制面。主 Pi 始终是唯一 Leader；runtime 只持久化事实、传递 settled 结果，并执行成员授权、DAG 依赖、成员忙闲和 owned-path 冲突约束。它不自动选专家、不创建任务；派发默认由 Leader 显式发起，只有显式打开 `drive` 后才会按依赖顺序自动派发可跑批次，判定与收尾始终归 Leader。
 
 ## 项目维护入口
 
@@ -38,7 +38,7 @@ agent_team({
 })
 ```
 
-一次注册同时固定 roster、reviewer、ExecutionTask DAG、具体 cwd 相对 ownership、局部 TaskPacket 和 acceptance。`agent_team` 的每个 action 使用独立的严格参数形状：`run` 只接 `taskId`，`parallel` 只接 `taskIds`，`review` 只接 `reviewRoundId`/`taskIds`，`expert` 只接对应 round、member、taskIds 和 objective；不要把其他 action 字段混入调用。成员可选 `headPrompt`/`tailPrompt` 作为长期提示词，任务可选同名字段作为一次性追加提示词；Runtime 的报告协议始终强制放在最终尾部。新成员省略 `model` 时继承主 Pi；只有用户明确要求覆盖时才填写真实可用目录中的精确 canonical `provider/model`，显式无效值会在任何持久化或 child 副作用前报错，绝不回退主模型。amendment 中既有成员省略 `model` 会保留其当前持久化选择，显式填写才切换。`set-auto` 默认关闭；关闭时 initial plan 与名册增长（新增成员）使用同一有界 TUI/RPC USER_GATE，同名册修订在授权面不变时（指令/任务/验收编辑）静默复用已批准授权；一旦放宽 `tools`/`kind`/`model`/`reviewerId`/`ownedPaths`，等同于扩大成员能做什么，会重新弹同一次门。拒绝、取消或中止不会分配 UUID、追加 TeamState、创建文件、启动 Dashboard 或 child；TUI 门倒计时结束且用户未操作时视为同意（RPC 原生对话框仍遵循 Pi 自身超时语义）。开关持久化；启用后跳过这些 plan gate，Leader 仍须显式派工，Reviewer verdict 和最终 `HUMAN_ACCEPT` 均不会自动填写。
+一次注册同时固定 roster、reviewer、ExecutionTask DAG、具体 cwd 相对 ownership、局部 TaskPacket 和 acceptance。`agent_team` 的每个 action 使用独立的严格参数形状：`run` 只接 `taskId`，`parallel` 只接 `taskIds`，`review` 只接 `reviewRoundId`/`taskIds`，`expert` 只接对应 round、member、taskIds 和 objective；不要把其他 action 字段混入调用。成员可选 `headPrompt`/`tailPrompt` 作为长期提示词，任务可选同名字段作为一次性追加提示词；Runtime 的报告协议始终强制放在最终尾部。新成员省略 `model` 时先用可用目录里的 `deepseek-flash`（按关键词匹配，provider 以本机配置为准；`PI_AGENT_TEAM_MEMBER_MODEL` 可指定精确 `provider/model`），目录里确实没有才继承主 Pi；只有需要换成别的模型时才显式填写真实可用目录中的精确 canonical `provider/model`，显式无效值会在任何持久化或 child 副作用前报错，绝不回退主模型。amendment 中既有成员省略 `model` 会保留其当前持久化选择，显式填写才切换。`set-auto` 默认关闭；关闭时 initial plan 与名册增长（新增成员）使用同一有界 TUI/RPC USER_GATE，同名册修订在授权面不变时（指令/任务/验收编辑）静默复用已批准授权；一旦放宽 `tools`/`kind`/`model`/`reviewerId`/`ownedPaths`，等同于扩大成员能做什么，会重新弹同一次门。拒绝、取消或中止不会分配 UUID、追加 TeamState、创建文件、启动 Dashboard 或 child；TUI 门倒计时结束且用户未操作时视为同意（RPC 原生对话框仍遵循 Pi 自身超时语义）。开关持久化；启用后跳过这些 plan gate，派发仍由 Leader 显式发起（或由 `drive` 自动派发），Reviewer verdict 和最终 `HUMAN_ACCEPT` 均不会自动填写。
 
 TUI 中该确认使用有界审阅视窗：`Approve` / `Reject` 固定可见，`↑` / `↓` / `PageUp` / `PageDown` 滚动正文，`←` / `→` 或 `Tab` 切换选项，`Enter` 确认当前选中项，`Esc` / `Ctrl+C` 始终拒绝，倒计时归零未操作则默认 Approve；正文为标准 Markdown（节标题/列表/加粗），TUI 端解析为主题色样式，IDE/RPC 端可直接渲染 MD，溢出时右缘显示滚动条。终端缩放后正文会重新换行并夹紧滚动位置。RPC 继续使用 Pi 原生 confirmation 协议。
 
@@ -52,9 +52,22 @@ agent_team({ action: "plan", team: "default", expectedRevision: 1, plan: nextPla
 
 名册只增不减：新增成员前先判断既有成员的 `kind`、角色书与权限边界能否覆盖新工作——能覆盖就把任务派给既有成员，只有专业方向、边界或独立性确实不匹配时才新增。计划不允许静默删除既有成员/任务；仍持有 ownership 的未完成任务不能改定义。新增成员、任务或变更成员配置、ownership、acceptance 都必须经过同一 plan revision 验证；在 auto 关闭时，只有新增成员或扩大授权才重新弹门。已释放锁的任务定义变更会回到待执行状态并保留 attempt 计数。模型/思考切换共用既有 `set-model`/Dashboard 后端通道。
 
-## 手动推进
+## 推进方式：drive 自动派发与手动循环
 
-runtime 不调度。Leader 每次显式启动：
+派发有两种模式，判定（VERIFIED/FIX_REQUIRED）与最终验收两种都归 Leader：
+
+- **`drive {on:true}`（自动推进，团队级、随 TeamState 持久化）**：每次落定后按依赖顺序自动派发可跑的批次（同批成员互异、路径不冲突、成员空闲且无人为暂停），任务只推进到 `SUBMITTED`；出现 `FIX_REQUIRED`/`BLOCKED`/`REPORT_INVALID` 立即暂停——不重试、不跳过、不换成员，只推一条暂停通知并给出下一步调用。显式 `run`/`parallel`/`resume`/`verify` 会清掉暂停标记，`drive {on:true}` 重新开始；`drive {on:false}` 只停止后续派发，运行中的成员不被打断。旧快照没有该字段等于关闭，手动循环行为逐字不变。
+- **手动循环（默认）**：runtime 不调度，Leader 每次显式启动。
+
+自动推进开着时，一项结果只报一次：本波落定明细与「批量待验」合成同一条父会话消息，并直接给出可复制的批量验收调用；不再逐成员各发一条 delta。`verify` 接受 `taskId` 或 `taskIds`，一次判定整批——整批先校验后落盘，任何目标不是 `SUBMITTED` 就整批拒绝。
+
+```ts
+agent_team({ action: "drive", on: true })                 // 打开自动推进（清掉旧的失败暂停）
+agent_team({ action: "verify", taskIds: ["a", "b"], verdict: "VERIFIED" })
+agent_team({ action: "drive", on: false })
+```
+
+Leader 手动推进的调用：
 
 ```ts
 agent_team({ action: "run", taskId: "implementation" })
@@ -115,19 +128,19 @@ consult 是「Leader 需要一个判断，但不需要一轮评审」的通道�
 | `/team stop [team] [member]` | 软停止成员（省略 member 停全队） |
 | `/team auto on\|off` | 持久化自动授权开关；省略参数只显示当前会话实际用于 USER_GATE 的值 |
 | `/team close [team]` | 人工验收后收尾 |
-| `/team doctor` | 无模型核对 Pi RPC 与精确恢复 |
+| `/team doctor` | 无模型核对 Pi RPC 与精确恢复（含会话 id 与名称在真实 Pi 上的一次启停往返） |
 | `/team activate` | 手动把 `agent_team` 加入当前会话的声明工具 |
 
 `/team-status` 与 `/team-doctor` 保留为薄封装，参数与行为不变；子命令实现只有 `index.ts:runTeamSubcommand` 一份。
 
 ## 控制面与健康告警
 
-新动作只作用于 Leader 显式指定的对象，全部在副作用前完成校验，绝不自动唤醒、自动派工或自动熔断：
+新动作只作用于 Leader 显式指定的对象，全部在副作用前完成校验，绝不自动唤醒、自动熔断；自动派发只在 `drive` 开着时发生：
 
 - `steer {member, message}`：对**正在运行**成员注入一条受控短消息（Pi 公开 steer RPC）。不创建任务、不改 owned paths、不触发任何自动 dispatch；client 没有公开 steer 能力时显式拒绝，不伪造冻结 RPC；空闲或不存在成员直接报错。
 - `pause {taskId}`：执行期软中断（与前台 Esc/`stop` 同一 abort 语义）。child client、Session UUID、授权与 Dashboard 全部保留；成员收尾为 `INTERRUPTED`，任务进入 `BLOCKED` 且标注「不重放」。
 - `resume {taskId | reviewRoundId | expertRoundId}`：Leader 显式重新派发**同一目标**的下一 attempt，三者只能给一个。执行任务复用 `run` 的全部 preflight（依赖、owned-path 锁、成员可用性与非法状态拒绝）；审查/专家轮次只接受 `BLOCKED`，复用原 reviewer/expert 与原 targetTaskIds（专家还复用原 objective），复核目标仍可审查后重新锁为 `AUDITING`。绝不新建轮次、越权验证或重放已接受的提示。
-- `answer-request {requestId, answer}` / `resolve-request {requestId}`：推进成员随报告提交的请求生命周期。请求由成员回报或成员上行产生 `OPEN`；`answer-request` 只接受 `OPEN`，记录答案后进入 `ANSWERED`，并在**发起成员自身**下一次显式 dispatch 时注入（即使 review/expert 使用了新的 roundId，注入后仍消费为 `RESOLVED`）；`resolve-request` 显式关闭 `OPEN/ANSWERED`，已 `RESOLVED` 拒绝重复操作。旧快照恢复时丢失状态的请求一律回 `OPEN`，绝不凭空判定已答复。
+- `answer-request {requestId, answer}` / `resolve-request {requestId}`：推进成员随报告提交的请求生命周期。请求由成员回报或成员上行产生 `OPEN`；`answer-request` 只接受 `OPEN`，记录答案后进入 `ANSWERED`，并在**发起成员自身**下一次显式 dispatch 时注入（即使 review/expert 使用了新的 roundId，注入后仍消费为 `RESOLVED`）；同一发起者的请求按提出顺序答复，前面还有 `OPEN` 时会拒绝跳答并给出该 requestId，避免成员收到与提问顺序不一致的答案；`resolve-request` 显式关闭 `OPEN/ANSWERED`，已 `RESOLVED` 拒绝重复操作。旧快照恢复时丢失状态的请求一律回 `OPEN`，绝不凭空判定已答复。
 - 健康快照：每次成员最终化一次性持久化三层模型证据（配置模型 / child RPC 报告模型 / 首条真实 assistant 回复模型）、最后事件与工具、本轮用量与 Context 占用。固定阈值（连续工具错误、重复同一工具次数、auto-retry 次数）只评估 `NORMAL → ELEVATED → DEGRADED → CRITICAL` 等级并留下原因，在同一成员的历史快照间只升不降、**只告警**——绝不自动 steer/stop/kill，也不触发派发。流式事件不逐条追加 TeamState 快照。
 
 ## 结构化 settled 报告
@@ -162,7 +175,7 @@ Coder 只能令任务进入 `SUBMITTED/BLOCKED/REPORT_INVALID`。只有计划指
 
 - **通道**：runtime 懒启动一个只监听 `127.0.0.1` 随机端口的小型入口（Node 标准库，不依赖 Dashboard、浏览器或 UI 模式），每个 child 单独签发临时令牌；令牌、端口只经环境变量注入，不写进 TeamState、提示词或工具结果。child 除下方「成员能力」放行的白名单外，只额外加载 `member-chat.ts` 这一个互通扩展，`--no-extensions` 继续隔离用户与项目扩展。
 - **发帖与提及**：正文里的 `@成员id` 是唯一的唤醒手段，`@leader` 恒有效，`@all` 只有 Leader 能用；成员名册以 plan 为准，未知 id 只当普通文本。发帖回执写明这条帖的 `#seq`、解析出的提及，以及每个被提及者各自的投递结果。
-- **唤醒路由**：接收者正在执行任务 → 用 Pi 公开 `steer` 把这条帖（引用块）注入当前回合；接收者 `APPROVED/IDLE`、无人为暂停且并发未满 → 起一轮聊天回合；其余（`STARTING`/`INTERRUPTED`/`STOPPED`/`ERROR`、人工暂停、并发满额）→ 保持未读，由它下一次显式派发按游标补读。接口未接受则不推进游标，也不自动重放。`kind:"answer"` 的帖是回合收尾答复，它再怎么 @ 人也不唤醒——一问一答不会互相点火。
+- **唤醒路由**：接收者正在执行任务 → 用 Pi 公开 `steer` 把这条帖（引用块）注入当前回合；接收者 `APPROVED/IDLE`、无人为暂停且并发未满 → 起一轮聊天回合；其余（`STARTING`/`INTERRUPTED`/`STOPPED`/`ERROR`、人工暂停、并发满额）→ 保持未读，由它下一次显式派发按游标补读。接口未接受则不推进游标，也不自动重放。`kind:"answer"` 的帖是回合收尾答复，它再怎么 @ 人也不唤醒——一问一答不会互相点火；纯致谢/回执（收到、谢谢、明白、👍 这类去掉提及与标点后只剩客套话的帖）同样不唤醒，帖子仍在板上等下次补读。
 - **聊天回合**：全工具，不是只读；但它是交流，不是派发——不产出报告信封、不改任务状态/attempt/ownership、不写 `members/<id>/output.md`、不进 `wait` 结果。上限 6 个模型回合、300 秒；每轮最多 5 帖。本轮没发过帖时，最后一段回复自动作为 `kind:"answer"` 的一条帖入板；发过就不补。越界写盘按该成员自己任务的 ownedPaths 判定，只追加 `workspaceWarning`（并注明本轮注入过哪些帖），不拦、不回滚。
 - **读模型与游标**：`MemberState.channelCursor` 记每人读到哪一条。派发与聊天回合开始时注入游标之后的板尾（最多 12 条，逐条引用块），提示被接受后推进游标；`team_chat read` / `agent_team action="read"` 可显式补读，补读不改任何人的游标。游标不进 `configHash`。
 - **@leader**：登记一条 `OPEN` 的 `kind=question` 请求（来源绑定发送者当前操作），发一条看板连线，并给主会话推一条带 `requestId`、正文过 `guardNote` 的通知；Leader 可 `steer` 实时回、`post` 回板、或 `answer-request` 留存答复。`leader` 是保留名，计划不允许成员取这个名字（大小写不敏感）。
@@ -211,8 +224,10 @@ Workspace 只维护：
 
 成员启动时调用 `setAutoCompaction(true)` 启用 Pi 原生 auto-compaction。orchestrator 不设自定义阈值，不在 settled 后主动调用 compact，也不写压缩交接文件。原生压缩或成员会话失败表现为既有 `ERROR/INTERRUPTED` 状态，不自动重放；由 Leader依据 TeamState 和成员输出决定是否轮换接续。
 
+成员会话路径按规范化后的 cwd 固定（`compat.ts:canonicalCwd`，即 `realpathSync` 结果）。pi 按 `path.resolve(cwd)` 精确比对会话头里的 cwd 且不解析符号链接，macOS 的 `/var` 与 `/private/var` 会被当成两个目录，结果是既有会话每次“找不到”、成员永远新开会话、`/team doctor` 也必失败。种子会话、子进程 cwd、会话目录名与按 cwd 列会话四处现在用同一个真实路径。
+
 Reviewer 的 `FINAL_VERIFY: VERIFIED` 只代表 Agent 证据完整。Optimizer gate 结束后仍由 Leader提交完成标准、证据、限制和手工入口，等待用户 `HUMAN_ACCEPT`。验收后调一次 `close {team}` 收尾（非自动授权会话会再弹一次 HUMAN_ACCEPT 确认，且这次**不设超时倒计时**（等不出来，只能明确点同意或拒绝），无 UI 时直接拒绝；`set-auto` 会话按全自动处理）：成员会话硬终止（状态 `STOPPED`，名册与 Session UUID 保留）、逐成员移出页面；除本队外无其他团队活动时关闭 Dashboard，页面收到 shutdown 先尝试自关，浏览器不允许时退回显示「已结束」；其他团队仍在跑时保留页面并说明原因。`close` 不自动触发，不代替验收。
 
 ## 兼容边界
 
-扩展只使用 Pi 公共 `appendEntry`、Session branch、RpcClient、confirmation 和 `sendMessage` API；不解析 Session JSONL。没有新增依赖、数据库、事件日志、snapshot 文件、轮询器、通知批处理器或自动调度器；成员互通只用 Node 标准库的 loopback 入口与显式加载的成员扩展，也不新增文件信箱。
+扩展只使用 Pi 公共 `appendEntry`、Session branch、RpcClient、confirmation 和 `sendMessage` API；不解析 Session JSONL。没有新增依赖、数据库、事件日志、snapshot 文件、轮询器、通知批处理器或后台调度器；`drive` 是 TeamState 里的一个显式开关，只在成员落定后推进一次，不建定时循环。成员互通只用 Node 标准库的 loopback 入口与显式加载的成员扩展，也不新增文件信箱。

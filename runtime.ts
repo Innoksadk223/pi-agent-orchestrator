@@ -37,6 +37,7 @@ import {
 	CHANNEL_ALL,
 	CHANNEL_LEADER,
 	channelPostsSince,
+	isCourtesyPost,
 	MAX_CHANNEL_INJECT_POSTS,
 	MAX_POST_CHARS,
 	migrateLegacyMessages,
@@ -63,6 +64,14 @@ export const IDLE_KEEP_ALIVE_MS = 30 * 60_000;
 export const IDLE_KEEP_ALIVE_ENV = "PI_AGENT_TEAM_IDLE_KEEP_ALIVE_MS";
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export const STATE_ENTRY_TYPE = "pi-agent-orchestrator";
+
+/**
+ * 成员模型的缺省值：计划里显式写的模型永远优先；省略时按关键词在可用目录里找
+ * deepseek-flash（或环境变量指定的精确 provider/model），目录里真的没有它才继承主 Pi。
+ * 成员子进程每多开一个都是一份真实开销，缺省放在快模型上，靠计划显式指定换大模型。
+ */
+export const DEFAULT_MEMBER_MODEL_MATCH = /deepseek-flash/iu;
+export const DEFAULT_MEMBER_MODEL_ENV = "PI_AGENT_TEAM_MEMBER_MODEL";
 // Custom session message type used to report detached member completions back
 // to the main Pi (success or async failure). Delivered as followUp + triggerTurn
 // so an idle main agent starts a continuation turn without steering a live chain.
@@ -215,6 +224,17 @@ export interface ManualPause {
 	at: string;
 }
 
+/**
+ * 自动推进开关（团队级，随 TeamState 持久化）。on=true 时 runtime 在每次落定后
+ * 按 runnableBatches 自动派发 READY 任务；遇到 FIX_REQUIRED/BLOCKED/REPORT_INVALID
+ * 就暂停并只推一条通知，等 Leader 显式 resume/run/verify 或再次 drive on 才继续。
+ * paused 只记「为什么停」，不记待重试的动作：本功能不重放已接受的提示。
+ */
+export interface DriverState {
+	on: boolean;
+	paused?: { kind: "failure" | "blocked" | "invalid"; reason: string; at: string; tasks: string[] };
+}
+
 export interface MemberHealth {
 	// 三层模型证据:配置模型(plan/set-model 持久化)、RPC 模型(child getState 报告)、
 	// 首回复模型(本轮第一条真实 assistant 回复的事件元数据)。
@@ -323,6 +343,8 @@ export interface TeamRecord {
 	// 网页手动暂停标记,按 memberId 索引(一个成员同一时刻只持有一个活动目标);
 	// 旧状态恢复时默认安全地初始化为空。
 	manualPauses?: Record<string, ManualPause>;
+	// 自动推进:旧快照没有该字段等于关闭(手动循环),不需要额外迁移。
+	driver?: DriverState;
 }
 
 export interface TeamState {
@@ -446,7 +468,7 @@ interface DispatchTask {
 }
 
 export interface ToolParams {
-	action: "plan" | "run" | "parallel" | "review" | "verify" | "expert" | "consult" | "wait" | "status" | "stop" | "kill" | "cancel" | "close" | "set-model" | "set-auto" | "steer" | "pause" | "resume" | "answer-request" | "resolve-request" | "post" | "read";
+	action: "plan" | "run" | "parallel" | "review" | "verify" | "expert" | "consult" | "wait" | "status" | "stop" | "kill" | "cancel" | "close" | "set-model" | "set-auto" | "drive" | "steer" | "pause" | "resume" | "answer-request" | "resolve-request" | "post" | "read";
 	team?: string;
 	member?: MemberInput;
 	plan?: PlanInput;
@@ -467,6 +489,8 @@ export interface ToolParams {
 	background?: boolean;
 	timeout?: number;
 	auto?: boolean;
+	// drive: 团队级自动推进开关（随 TeamState 持久化）。on=false 停止自动派发。
+	on?: boolean;
 	// steer: Leader 对正在运行成员的受控短消息注入(Pi 公开 steer RPC)；
 	// post: Leader 在共享聊天板上的发言正文（正文里的 @成员id 会唤醒对方，@all 广播）。
 	message?: string;
@@ -486,6 +510,13 @@ interface ParentCompletion {
 	epoch: number;
 	revalidate?: () => { content: string; details: unknown } | undefined;
 	signature?: string;
+}
+
+/** 自动推进下同一次落定波里的一个成员结果：合成一条父会话通知，不再逐条推。 */
+interface DriverWaveItem {
+	label: string;
+	summary?: string;
+	details: unknown;
 }
 
 export class TeamInputError extends Error {
@@ -564,7 +595,23 @@ function pickMemberModel(
 	memberId: string,
 	currentModel?: ModelRef,
 ): ModelRef {
-	if (!value) return parseModel(undefined, currentModel ?? ctx.model);
+	if (!value) {
+		if (currentModel) return currentModel;
+		const inherited = parseModel(undefined, ctx.model);
+		// 1. 环境变量写的是精确 provider/model；写错或目录里没有就跳到下一步。
+		const override = process.env[DEFAULT_MEMBER_MODEL_ENV]?.trim();
+		if (override) {
+			try {
+				const preferred = parseModel(override);
+				if (!modelUnavailableReason(preferred, ctx)) return preferred;
+			} catch { /* 写错了就当没写。 */ }
+		}
+		// 2. 缺省按关键词找：provider 叫什么取决于本机配置，不写死。
+		const match = ctx.listModels?.().find((candidate) => DEFAULT_MEMBER_MODEL_MATCH.test(candidate.id));
+		if (match) return { provider: match.provider, id: match.id };
+		// 3. 目录里没有 deepseek-flash 就继承主 Pi，而不是报错。
+		return inherited;
+	}
 	let requested: ModelRef;
 	try {
 		requested = parseModel(value);
@@ -617,7 +664,7 @@ const ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 export const CONTROL_FIELDS = [
 	"member", "plan", "expectedRevision", "validateOnly",
 	"taskId", "taskIds", "reviewRoundId", "verdict", "fixPrompt", "expertRoundId", "expertId", "objective",
-	"background", "timeout", "auto", "full", "message", "requestId", "answer", "since", "limit",
+	"background", "timeout", "auto", "on", "full", "message", "requestId", "answer", "since", "limit",
 ] as const;
 type ControlField = (typeof CONTROL_FIELDS)[number];
 export const ACTION_FIELDS: Record<ToolParams["action"], readonly ControlField[]> = {
@@ -626,7 +673,8 @@ export const ACTION_FIELDS: Record<ToolParams["action"], readonly ControlField[]
 	parallel: ["taskIds", "background"],
 	cancel: ["taskIds"],
 	review: ["taskIds", "reviewRoundId", "background"],
-	verify: ["taskId", "verdict", "fixPrompt"],
+	verify: ["taskId", "taskIds", "verdict", "fixPrompt"],
+	drive: ["on"],
 	expert: ["expertRoundId", "expertId", "taskIds", "objective", "background"],
 	consult: ["member", "objective", "expertRoundId", "background"],
 	steer: ["member", "message"],
@@ -652,7 +700,7 @@ const REPORT_PROTOCOL_START = "End with exactly one report envelope as the final
 const EVIDENCE_GUIDELINE = `${REPORT_PROTOCOL_START} Put a <report>...</report> block at the end of the reply. Evidence items are optional path:line references with /.`;
 // 派发时生成的权威汇报说明。type 与 taskId/reviewRoundId/expertRoundId 由插件按本次派发填入。
 const ENVELOPE_RULES =
-	"Authoritative report envelope, overriding any earlier report wording: end with a <report>...</report> block as the final content (nothing non-empty after </report>). A clean round writes no body above <report>; only BLOCKED, an assumption the Leader should know, or human action being needed justifies at most 3 short lines above the block. summary is one short conclusion sentence (no self-check numbers or process recap, never repeating those lines). evidence lines (optional, path:line) and request lines (optional, kind | text where kind is question|scope|dependency|human) may repeat.";
+	"Authoritative report envelope, overriding any earlier report wording: the final content is one <report>...</report> block, nothing non-empty after it. A clean round writes no body above it; only BLOCKED, an assumption the Leader should know, or human action being needed justifies at most 3 short lines above the block. summary is one conclusion sentence, never repeating those lines. evidence lines (optional, path:line) and request lines (optional, kind | text: question|scope|dependency|human) may repeat.";
 /**
  * 汇报块模板只在派发时生成，绝不写进 TaskState；outputContract 里烘入的协议文本在派发时被剥掉，
  * 避免同一轮出现两套回报写法。
@@ -1200,10 +1248,13 @@ export function validateToolRequest(params: ToolParams, state: TeamState): void 
 		}
 		return;
 	}
-	// Leader 直审：对单个 SUBMITTED 任务直接给出 VERIFIED/FIX_REQUIRED，不创建轮次、不派发成员。
+	// Leader 直审：对 SUBMITTED 任务直接给出 VERIFIED/FIX_REQUIRED，不创建轮次、不派发成员。
+	// taskIds 让一次判定覆盖一整批（批量验收）；taskId 与 taskIds 同时给时合并去重。
 	if (params.action === "verify") {
 		if (!team?.plan) throw new TeamInputError(`verify requires a registered plan for team ${teamId}.`);
-		if (!params.taskId) throw new TeamInputError("verify requires taskId.");
+		const ids = [...new Set([...(params.taskIds ?? []), ...(params.taskId ? [params.taskId] : [])])];
+		if (ids.length === 0) throw new TeamInputError("verify requires taskId or taskIds.");
+		if (ids.length > MAX_PARALLEL_TASKS) throw new TeamInputError(`verify accepts at most ${MAX_PARALLEL_TASKS} task ids.`);
 		if (params.verdict !== "VERIFIED" && params.verdict !== "FIX_REQUIRED") {
 			throw new TeamInputError("verify requires verdict VERIFIED or FIX_REQUIRED.");
 		}
@@ -1310,6 +1361,11 @@ export function validateToolRequest(params: ToolParams, state: TeamState): void 
 	}
 	if (params.action === "set-auto") {
 		if (params.auto === undefined) throw new TeamInputError("set-auto requires auto: true|false.");
+		return;
+	}
+	if (params.action === "drive") {
+		if (!team?.plan) throw new TeamInputError(`drive requires a registered plan for team ${teamId}.`);
+		if (typeof params.on !== "boolean") throw new TeamInputError("drive requires on: true|false.");
 		return;
 	}
 	if (params.action === "status") {
@@ -1449,7 +1505,7 @@ export function memberTextForPrompt(text: string): string {
  * 明确队友间自行协作对齐、不让 Leader 传话，只在必须由 Leader 拍板或请用户决定时 @leader。
  */
 const CHANNEL_PUSH_LINE =
-	"交活只写进 <report>，不在聊天板发交活帖；队友间的信息、口径、接口或分歧直接用 team_chat action=post 并 @成员id 自行对齐，不要等 Leader 传话——对方在跑会实时收到，忙时也会排队等它空闲后自动拉起。只在必须由 Leader 裁决、扩大权限或需请用户决定时才 @leader。";
+	"交活只写进 <report>，不在聊天板发交活帖；队友间的信息、口径、接口或分歧直接用 team_chat action=post @成员id 自行对齐，不要等 Leader 传话。只在必须由 Leader 裁决、扩大权限或需请用户决定时才 @leader。";
 
 /**
  * 聊天板注入块：游标之后未读的一批帖子，逐条按引用块送进提示词。
@@ -2386,6 +2442,15 @@ export class TeamRuntime {
 	private dashboard?: TeamDashboard;
 	private readOnlyError?: string;
 	private lastCompatibility?: CompatibilityReport;
+	// 自动推进：同一团队的多次落定合并成一次推进（advanceTimers）；advancing 防重入；
+	// driverWaves 暂存本波及待推送的成员结果，由 pushDriverWave 合成一条父会话通知。
+	private readonly advancing = new Set<string>();
+	private readonly advanceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	private readonly advanceCtx = new Map<string, RuntimeContext>();
+	private readonly advanceAgain = new Set<string>();
+	private readonly driverWaves = new Map<string, DriverWaveItem[]>();
+	// 已经点名要求验收的 `${taskId}#${attempt}`：同一个 attempt 不被反复要求验收（重启后重报一次可接受）。
+	private readonly announcedSubmitted = new Map<string, Set<string>>();
 
 	constructor(
 		compatibility: CompatibilityPort,
@@ -2451,16 +2516,7 @@ export class TeamRuntime {
 		this.runControls.clear();
 		this.runTargets.clear();
 		this.backgroundResults.clear();
-		for (const wait of this.settleWaits.values()) wait.cancel();
-		this.settleWaits.clear();
-		for (const timer of this.parentCompletionTimers.values()) clearTimeout(timer);
-		this.parentCompletionTimers.clear();
-		if (this.parentCompletionIdleWatch) {
-			clearTimeout(this.parentCompletionIdleWatch);
-			this.parentCompletionIdleWatch = undefined;
-		}
-		this.parentCompletionQueues.clear();
-		this.queuedParentCompletions = 0;
+		this.clearRunScratch();
 		// 旧 child 的聊天板凭据全部作废(进程可能已不在本会话内)。
 		this.channelBridge?.revokeAll();
 		this.chatTurns.clear();
@@ -2509,6 +2565,11 @@ export class TeamRuntime {
 		// 成员发帖请求是异步的：保留最近一次真实工具调用上下文用于持久化/通知。
 		this.chatCtx = ctx;
 		const teamId = params.team ?? "default";
+		// 显式推进等于人已接管：清掉自动推进的失败暂停（drive 开关本身不变）。
+		if (params.action === "run" || params.action === "parallel" || params.action === "resume") {
+			const active = this.state.teams[teamId];
+			if (active) this.clearDriverPause(active);
+		}
 		if (params.action === "plan") {
 			if (this.readOnlyError) throw new TeamStateError(this.readOnlyError);
 			return this.planResult(teamId, params.plan as PlanInput, params.expectedRevision, ctx, signal, params.validateOnly === true);
@@ -2527,7 +2588,7 @@ export class TeamRuntime {
 		if (params.action === "steer") return this.steerResult(teamId, (params.member as MemberInput).id, params.message as string, ctx);
 		if (params.action === "post") return this.postResult(teamId, params.message as string, ctx);
 		if (params.action === "pause") return this.pauseResult(teamId, params.taskId as string, ctx);
-		if (params.action === "verify") return this.verifyResult(teamId, params.taskId as string, params.verdict as TaskVerdict, params.fixPrompt, ctx);
+		if (params.action === "verify") return this.verifyResult(teamId, params, ctx);
 		if (params.action === "answer-request") return this.answerRequestResult(teamId, params.requestId as string, params.answer as string, ctx);
 		if (params.action === "resolve-request") return this.resolveRequestResult(teamId, params.requestId as string, ctx);
 		this.lastCompatibility = await this.compatibility.featureCheck(ctx.capabilities);
@@ -2550,31 +2611,14 @@ export class TeamRuntime {
 		if (params.action === "set-model") {
 			return this.setModelResult(teamId, params.member as MemberInput, ctx);
 		}
+		if (params.action === "drive") {
+			return this.driveResult(teamId, params.on === true, ctx);
+		}
 		if (params.action === "wait") {
 			return this.waitResult(teamId, (params.member as MemberInput).id, params.timeout, ctx, signal);
 		}
 		const detached = params.background !== false;
-		// resume 三选一：审查/专家在原轮次上开新 attempt，执行任务沿用 run 的前置校验。
-		const dispatch = params.action === "run" || params.action === "parallel"
-			? this.preflightExecutionDispatch(teamId, params.action === "parallel" ? params.taskIds as string[] : [params.taskId as string], ctx)
-			: params.action === "resume"
-				? params.reviewRoundId !== undefined
-					? this.preflightReviewResume(teamId, params.reviewRoundId, ctx)
-					: params.expertRoundId !== undefined
-						? this.preflightExpertResume(teamId, params.expertRoundId, ctx)
-						: this.preflightExecutionDispatch(teamId, [params.taskId as string], ctx)
-				: params.action === "review"
-					? this.preflightReviewDispatch(teamId, params.reviewRoundId as string, params.taskIds as string[], ctx)
-					: params.action === "consult"
-						? this.preflightConsult(teamId, params.expertRoundId, (params.member as MemberInput).id, params.objective as string, ctx)
-						: this.preflightExpertDispatch(
-							teamId,
-							params.expertRoundId as string,
-							params.expertId as string,
-							params.taskIds as string[],
-							params.objective as string,
-							ctx,
-						);
+		const dispatch = this.prepareDispatch(params, teamId, ctx);
 		const tasks = dispatch.tasks;
 
 		this.lastCompatibility = await this.compatibility.ensureCompatible(ctx.cwd, ctx.capabilities);
@@ -2590,10 +2634,7 @@ export class TeamRuntime {
 			const failure = prepared.find((result) => result.status === "rejected");
 			if (failure?.status === "rejected") throw failure.reason;
 		} catch (error) {
-			await Promise.allSettled(preparedKeys.map(async (key) => {
-				await this.clients.get(key)?.stop();
-				this.clients.delete(key);
-			}));
+			await this.stopPreparedClients(preparedKeys);
 			throw error;
 		}
 		const beforeActivation = this.getState();
@@ -2601,11 +2642,17 @@ export class TeamRuntime {
 			dispatch.activate();
 		} catch (error) {
 			this.state = beforeActivation;
-			await Promise.allSettled(preparedKeys.map(async (key) => {
-				await this.clients.get(key)?.stop();
-				this.clients.delete(key);
-			}));
+			await this.stopPreparedClients(preparedKeys);
 			throw error;
+		}
+		// 激活之后再清一次：启动期间可能有一个已经排队的自动推进看到旧状态重新落下了暂停。
+		// 显式派发就是人已接管，以这一次为准。
+		if (params.action === "run" || params.action === "parallel" || params.action === "resume") {
+			const live = this.state.teams[teamId];
+			if (live?.driver?.paused) {
+				this.clearDriverPause(live);
+				if (!this.readOnlyError) this.persist(ctx);
+			}
 		}
 		const results =
 			params.action === "run" || params.action === "resume"
@@ -2634,6 +2681,40 @@ export class TeamRuntime {
 		return response;
 	}
 
+	/**
+	 * action → 前置校验：执行任务、审查轮次、只读轮次（expert/consult）各一条，
+	 * resume 按给了 reviewRoundId / expertRoundId / taskId 分流到同一条路径。
+	 */
+	private prepareDispatch(
+		params: ToolParams,
+		teamId: string,
+		ctx: RuntimeContext,
+	): { tasks: DispatchTask[]; activate: () => void } {
+		const resuming = params.action === "resume";
+		const reviewId = params.reviewRoundId;
+		const expertId = params.expertRoundId;
+		if (params.action === "run" || params.action === "parallel" || (resuming && reviewId === undefined && expertId === undefined)) {
+			const taskIds = params.action === "parallel" ? params.taskIds as string[] : [params.taskId as string];
+			return this.preflightExecutionDispatch(teamId, taskIds, ctx);
+		}
+		if (params.action === "review" || (resuming && reviewId !== undefined)) {
+			return this.preflightReview(teamId, reviewId as string, resuming ? undefined : params.taskIds as string[], ctx);
+		}
+		// expert / consult，含二者的 resume：续跑时除轮次 id 外的字段一律以原轮次为准。
+		return this.preflightReadOnlyRound(
+			teamId,
+			{
+				kind: params.action === "consult" ? "consult" : (this.state.teams[teamId]?.plan?.memberKinds[params.expertId as string] ?? "debugger"),
+				roundId: expertId,
+				resume: resuming,
+				memberId: (params.expertId ?? (params.member as MemberInput | undefined)?.id),
+				taskIds: params.taskIds,
+				objective: params.objective,
+			},
+			ctx,
+		);
+	}
+
 	private assertPlannedMemberAvailable(team: TeamRecord, memberId: string): MemberState {
 		const member = team.members[memberId];
 		if (!member) throw new TeamInputError(`Unknown planned member ${team.id}/${memberId}.`);
@@ -2642,6 +2723,74 @@ export class TeamRuntime {
 			throw new TeamInputError(`Planned member ${team.id}/${memberId} is busy.`);
 		}
 		return member;
+	}
+
+	/** 会话级运行态清理：分支恢复与 shutdown 都是同一件事，差别只在各自额外的收尾。 */
+	private clearRunScratch(): void {
+		for (const wait of this.settleWaits.values()) wait.cancel();
+		this.settleWaits.clear();
+		for (const timer of this.parentCompletionTimers.values()) clearTimeout(timer);
+		this.parentCompletionTimers.clear();
+		if (this.parentCompletionIdleWatch) {
+			clearTimeout(this.parentCompletionIdleWatch);
+			this.parentCompletionIdleWatch = undefined;
+		}
+		this.parentCompletionQueues.clear();
+		this.queuedParentCompletions = 0;
+	}
+
+	/** 派发启动失败时回滚：停掉本次已建好的 child，不留半启动状态。 */
+	private async stopPreparedClients(keys: readonly string[]): Promise<void> {
+		await Promise.allSettled(keys.map(async (key) => {
+			await this.clients.get(key)?.stop();
+			this.clients.delete(key);
+		}));
+	}
+
+	/** 有 plan 才有派发面：所有 preflight 共用这一个入口，不再各写一句同样的报错。 */
+	private plannedTeam(teamId: string): TeamRecord {
+		const team = this.state.teams[teamId];
+		if (!team?.plan) throw new TeamInputError(`Team ${teamId} has no registered plan.`);
+		return team;
+	}
+
+	/** 任务计数行：状态=数量，按传入顺序输出（通知与看板同口径）。 */
+	private countsText(counts: Record<string, number>): string {
+		return Object.entries(counts).map(([status, count]) => `${status}=${count}`).join(", ");
+	}
+
+	/**
+	 * 只读轮次与审查轮次的 DispatchTask 组装：注入块、目标与请求 id 只在这里成型，
+	 * 四类派发不各写一份同形状字面量。
+	 */
+	private dispatchTask(
+		memberId: string,
+		target: RunTarget,
+		task: string,
+		inject: ReturnType<TeamRuntime["injections"]>,
+	): DispatchTask {
+		return {
+			member: { id: memberId },
+			task,
+			target,
+			channelSeq: inject.channelSeq,
+			channelPostIds: inject.channelPostIds,
+			requestIds: inject.requestIds,
+		};
+	}
+
+	/** 目标当前状态/尝试的快照：通知入队后、真正送达前用它复核，变了就丢弃。 */
+	private targetSnapshot(teamId: string, target: RunTarget): { status?: string; attempt?: number } {
+		const team = this.state.teams[teamId];
+		return { status: this.targetStatus(team, target.type, target.id), attempt: this.targetAttempt(team, target.type, target.id) };
+	}
+
+	private targetUnchanged(teamId: string, target: RunTarget, snapshot: { status?: string; attempt?: number }): boolean {
+		const team = this.state.teams[teamId];
+		if (!team) return false;
+		if (snapshot.status !== undefined && this.targetStatus(team, target.type, target.id) !== snapshot.status) return false;
+		if (snapshot.attempt !== undefined && this.targetAttempt(team, target.type, target.id) !== snapshot.attempt) return false;
+		return true;
 	}
 
 	/**
@@ -2823,8 +2972,7 @@ export class TeamRuntime {
 		)
 			? plan.acceptance
 			: undefined;
-		const tail = this.channelTail(team, reviewer.id);
-		const answers = this.collectRequestAnswers(team, reviewer.id);
+		const inject = this.injections(team, reviewer.id);
 		/* 审查要看的判据必须随派发直接交到 Reviewer 手上：只给提交说明会让它盲审，
 		 * 或者迫使它用一条聊天板帖子回头要验收标准。按 taskId 分组的条目与看板的
 		 * 字段头白名单（**Acceptance** / **Constraints**）对齐，任务浮层能直接展示。 */
@@ -2836,8 +2984,7 @@ export class TeamRuntime {
 			this.scopeMapSegment(team, reviewer.id),
 			`Review planned tasks in ReviewRound ${roundId}. You are the reviewer for this round and the only member authorized to decide VERIFIED or FIX_REQUIRED. Do not modify deliverables.`,
 			this.channelPushLine(),
-			channelInjectionBlock(tail.posts, reviewer.id, tail.remaining),
-			answeredRequestsBlock(answers),
+			inject.block,
 			markdownFields(`Review Round: ${roundId}`, [
 				["Targets", targets.map((task) => `${task.id} (attempt ${task.attempt})`)],
 				["Acceptance", grouped((task) => task.packet.acceptance)],
@@ -2848,14 +2995,7 @@ export class TeamRuntime {
 			reviewer.tailPrompt ? `Member tail prompt:\n${reviewer.tailPrompt}` : "",
 			envelopeContract("review", roundId),
 		].join("\n\n");
-		return {
-			member: { id: reviewer.id },
-			task: prompt,
-			target: { team: team.id, type: "review", id: roundId },
-			channelSeq: tail.seq,
-			channelPostIds: tail.posts.map((post) => post.id),
-			requestIds: answers.map((request) => request.id),
-		};
+		return this.dispatchTask(reviewer.id, { team: team.id, type: "review", id: roundId }, prompt, inject);
 	}
 
 	// 审查目标必须仍全部处于 SUBMITTED(软停/中断后回到该状态),否则拒绝续跑。
@@ -2875,62 +3015,50 @@ export class TeamRuntime {
 		}
 	}
 
-	private preflightReviewDispatch(
+	/**
+	 * 审查轮次的一条路径：新建（给 taskIds）与继续原轮次（只给 roundId、轮次必须是 BLOCKED）
+	 * 共用同一份目标快照、全局验收与一次性注入，避免续跑时口径漂移。
+	 */
+	private preflightReview(
 		teamId: string,
 		roundId: string,
-		taskIds: string[],
+		taskIds: string[] | undefined,
 		ctx: RuntimeContext,
 	): { tasks: DispatchTask[]; activate: () => void } {
-		const team = this.state.teams[teamId];
-		if (!team?.plan) throw new TeamInputError(`Team ${teamId} has no registered plan.`);
-		if (team.reviewRounds[roundId]) throw new TeamInputError(`ReviewRound ${roundId} already exists; use a new round id.`);
-		const reviewerId = team.plan.reviewerId;
+		const team = this.plannedTeam(teamId);
+		const round = team.reviewRounds[roundId];
+		const resuming = taskIds === undefined;
+		if (resuming) {
+			if (!round) throw new TeamInputError(`Unknown ReviewRound ${roundId}; resume re-runs an existing round only.`);
+			if (round.status !== "BLOCKED") throw new TeamInputError(`ReviewRound ${roundId} is ${round.status}; only a BLOCKED round can be resumed.`);
+		} else if (round) {
+			throw new TeamInputError(`ReviewRound ${roundId} already exists; use a new round id.`);
+		}
+		const reviewerId = round ? round.reviewerId : team.plan!.reviewerId;
 		if (!reviewerId) throw new TeamInputError(`Team ${teamId} has no plan reviewer; use verify to record a Leader verdict.`);
 		const reviewer = this.assertPlannedMemberAvailable(team, reviewerId);
-		const targets = this.reviewTargets(team, taskIds);
+		const targets = this.reviewTargets(team, taskIds ?? round!.targetTaskIds);
 		return {
 			tasks: [this.reviewDispatchTask(team, roundId, reviewer, targets)],
 			activate: () => {
-				team.reviewRounds[roundId] = {
-					id: roundId,
-					reviewerId: reviewer.id,
-					targetTaskIds: [...taskIds],
-					status: "RUNNING",
-					attempt: 1,
-					updatedAt: this.now(),
-				};
+				const live = team.reviewRounds[roundId];
+				if (live) {
+					live.status = "RUNNING";
+					live.attempt++;
+					live.updatedAt = this.now();
+					delete live.lastIssue;
+				} else {
+					team.reviewRounds[roundId] = {
+						id: roundId,
+						reviewerId: reviewer.id,
+						targetTaskIds: [...taskIds!],
+						status: "RUNNING",
+						attempt: 1,
+						updatedAt: this.now(),
+					};
+				}
 				this.lockReviewTargets(targets);
 				this.clearManualPause(team, reviewer.id, { type: "review", id: roundId });
-				this.persist(ctx);
-			},
-		};
-	}
-
-	/**
-	 * resume 审查原轮次:只对 BLOCKED 的既有轮次开新 attempt,复用当前授权审查员与
-	 * 原 targetTaskIds。不新建轮次、不越权验证、不重放已被接受的提示。
-	 */
-	private preflightReviewResume(
-		teamId: string,
-		roundId: string,
-		ctx: RuntimeContext,
-	): { tasks: DispatchTask[]; activate: () => void } {
-		const team = this.state.teams[teamId];
-		if (!team?.plan) throw new TeamInputError(`Team ${teamId} has no registered plan.`);
-		const round = team.reviewRounds[roundId];
-		if (!round) throw new TeamInputError(`Unknown ReviewRound ${roundId}; resume re-runs an existing round only.`);
-		if (round.status !== "BLOCKED") throw new TeamInputError(`ReviewRound ${roundId} is ${round.status}; only a BLOCKED round can be resumed.`);
-		const reviewer = this.assertPlannedMemberAvailable(team, round.reviewerId);
-		const targets = this.reviewTargets(team, round.targetTaskIds);
-		return {
-			tasks: [this.reviewDispatchTask(team, roundId, reviewer, targets)],
-			activate: () => {
-				round.status = "RUNNING";
-				round.attempt++;
-				round.updatedAt = this.now();
-				delete round.lastIssue;
-				this.lockReviewTargets(targets);
-				this.clearManualPause(team, reviewer.id, { type: "review", id: round.id });
 				this.persist(ctx);
 			},
 		};
@@ -2948,14 +3076,12 @@ export class TeamRuntime {
 		member: MemberState,
 		targets: ExecutionTask[],
 	): DispatchTask {
-		const tail = this.channelTail(team, member.id);
-		const answers = this.collectRequestAnswers(team, member.id);
+		const inject = this.injections(team, member.id);
 		const prompt = [
 			this.scopeMapSegment(team, member.id),
 			`Perform read-only ${kind} ExpertRound ${roundId}. Do not modify deliverables and do not change task verification state.`,
 			this.channelPushLine(),
-			channelInjectionBlock(tail.posts, member.id, tail.remaining),
-			answeredRequestsBlock(answers),
+			inject.block,
 			markdownFields(`Expert Round: ${roundId}`, [
 				["Kind", kind],
 				["Objective", objective],
@@ -2964,14 +3090,7 @@ export class TeamRuntime {
 			member.tailPrompt ? `Member tail prompt:\n${member.tailPrompt}` : "",
 			envelopeContract("expert", roundId),
 		].join("\n\n");
-		return {
-			member: { id: member.id },
-			task: prompt,
-			target: { team: team.id, type: "expert", id: roundId },
-			channelSeq: tail.seq,
-			channelPostIds: tail.posts.map((post) => post.id),
-			requestIds: answers.map((request) => request.id),
-		};
+		return this.dispatchTask(member.id, { team: team.id, type: "expert", id: roundId }, prompt, inject);
 	}
 
 	/**
@@ -2984,23 +3103,14 @@ export class TeamRuntime {
 		objective: string,
 		member: MemberState,
 	): DispatchTask {
-		const tail = this.channelTail(team, member.id);
-		const answers = this.collectRequestAnswers(team, member.id);
+		const inject = this.injections(team, member.id);
 		const prompt = [
 			`${READONLY_MARKER} ${CONSULT_TURN_NOTICE}：只回答下面的问题。不要修改文件、不要运行 bash、不要发言、不要输出报告信封。`,
 			`Consult ${roundId}: ${objective}`,
-			channelInjectionBlock(tail.posts, member.id, tail.remaining),
-			answeredRequestsBlock(answers),
+			inject.block,
 			"可以先用只读工具查看仓库作为依据，然后用简洁的纯文本直接回答。",
 		].filter(Boolean).join("\n\n");
-		return {
-			member: { id: member.id },
-			task: prompt,
-			target: { team: team.id, type: "expert", id: roundId },
-			channelSeq: tail.seq,
-			channelPostIds: tail.posts.map((post) => post.id),
-			requestIds: answers.map((request) => request.id),
-		};
+		return this.dispatchTask(member.id, { team: team.id, type: "expert", id: roundId }, prompt, inject);
 	}
 
 	private expertTargets(team: TeamRecord, kind: ReadOnlyRoundKind, taskIds: readonly string[]): ExecutionTask[] {
@@ -3015,74 +3125,62 @@ export class TeamRuntime {
 		});
 	}
 
-	private preflightExpertDispatch(
-		teamId: string,
-		roundId: string,
-		expertId: string,
-		taskIds: string[],
-		objective: string,
-		ctx: RuntimeContext,
-	): { tasks: DispatchTask[]; activate: () => void } {
-		const team = this.state.teams[teamId];
-		if (!team?.plan) throw new TeamInputError(`Team ${teamId} has no registered plan.`);
-		if (team.expertRounds[roundId]) throw new TeamInputError(`ExpertRound ${roundId} already exists; use a new round id.`);
-		const kind = team.plan.memberKinds[expertId];
-		if (kind !== "debugger" && kind !== "product" && kind !== "optimizer") {
-			throw new TeamInputError(`Member ${expertId} is not a planned read-only expert.`);
-		}
-		const expert = this.assertPlannedMemberAvailable(team, expertId);
-		const targets = this.expertTargets(team, kind, taskIds);
-		return {
-			tasks: [this.expertDispatchTask(team, roundId, kind, objective, expert, targets)],
-			activate: () => {
-				team.expertRounds[roundId] = {
-					id: roundId,
-					expertId,
-					kind,
-					targetTaskIds: [...taskIds],
-					objective,
-					status: "RUNNING",
-					attempt: 1,
-					updatedAt: this.now(),
-				};
-				this.clearManualPause(team, expert.id, { type: "expert", id: roundId });
-				this.persist(ctx);
-			},
-		};
-	}
-
 	/**
-	 * consult：向任意已规划成员做一句话只读短问答。轮次复用 expertRounds 的持久化结构
-	 * (kind="consult"，不提升 STATE_SCHEMA_VERSION)，targets 固定为空数组：
-	 * 不绑 taskIds、不改任何 ExecutionTask 的 status。
+	 * 只读轮次的唯一前置校验与组装。expert（debugger/product/optimizer）与 consult（任意已规划
+	 * 成员的一句话短问答）共用同一份轮次记录结构；新建与「继续 BLOCKED 原轮次」也走同一条
+	 * 路径：续跑一律复用原 expertId / targetTaskIds / objective，不新建轮次、不重放提示。
+	 * consult 只差三件事：id 可自动生成、成员资格不限、目标固定为空。
 	 */
-	private preflightConsult(
+	private preflightReadOnlyRound(
 		teamId: string,
-		roundId: string | undefined,
-		memberId: string,
-		objective: string,
+		request: { kind: ReadOnlyRoundKind; roundId?: string; resume?: boolean; memberId?: string; taskIds?: string[]; objective?: string },
 		ctx: RuntimeContext,
 	): { tasks: DispatchTask[]; activate: () => void } {
-		const team = this.state.teams[teamId];
-		if (!team?.plan) throw new TeamInputError(`Team ${teamId} has no registered plan.`);
-		const id = roundId ?? this.nextConsultRoundId(team);
-		if (team.expertRounds[id]) throw new TeamInputError(`Consult round ${id} already exists; use a new round id.`);
+		const team = this.plannedTeam(teamId);
+		const resuming = request.resume === true;
+		const existing = request.roundId === undefined ? undefined : team.expertRounds[request.roundId];
+		if (resuming) {
+			if (!existing) throw new TeamInputError(`Unknown ExpertRound ${request.roundId}; resume re-runs an existing round only.`);
+			if (existing.status !== "BLOCKED") throw new TeamInputError(`ExpertRound ${existing.id} is ${existing.status}; only a BLOCKED round can be resumed.`);
+		}
+		const kind: ReadOnlyRoundKind = resuming
+			? existing!.kind === "consult" ? "consult" : (team.plan!.memberKinds[existing!.expertId] as ReadOnlyRoundKind)
+			: request.kind;
+		const roundId = resuming ? existing!.id : request.roundId ?? this.nextConsultRoundId(team);
+		if (!resuming && existing) throw new TeamInputError(`${existing.kind === "consult" ? "Consult round" : "ExpertRound"} ${existing.id} already exists; use a new round id.`);
+		const memberId = resuming ? existing!.expertId : request.memberId!;
+		const objective = resuming ? existing!.objective : request.objective ?? "";
 		// consult 不要求成员是 debugger/product/optimizer，但仍必须是已规划且当前空闲的成员。
+		if (kind !== "consult" && kind !== "debugger" && kind !== "product" && kind !== "optimizer") {
+			throw new TeamInputError(`Member ${memberId} is not a planned read-only expert.`);
+		}
 		const member = this.assertPlannedMemberAvailable(team, memberId);
+		const targets = kind === "consult" ? [] : this.expertTargets(team, kind, resuming ? existing!.targetTaskIds : request.taskIds ?? []);
+		const task = kind === "consult"
+			? this.consultDispatchTask(team, roundId, objective, member)
+			: this.expertDispatchTask(team, roundId, kind, objective, member, targets);
 		return {
-			tasks: [this.consultDispatchTask(team, id, objective, member)],
+			tasks: [task],
 			activate: () => {
-				team.expertRounds[id] = {
-					id,
-					expertId: memberId,
-					kind: "consult",
-					targetTaskIds: [],
-					objective,
-					status: "RUNNING",
-					attempt: 1,
-					updatedAt: this.now(),
-				};
-				this.clearManualPause(team, member.id, { type: "expert", id });
+				const live = team.expertRounds[roundId];
+				if (live) {
+					live.status = "RUNNING";
+					live.attempt++;
+					live.updatedAt = this.now();
+					delete live.lastIssue;
+				} else {
+					team.expertRounds[roundId] = {
+						id: roundId,
+						expertId: memberId,
+						kind,
+						targetTaskIds: targets.map((target) => target.id),
+						objective,
+						status: "RUNNING",
+						attempt: 1,
+						updatedAt: this.now(),
+					};
+				}
+				this.clearManualPause(team, member.id, { type: "expert", id: roundId });
 				this.persist(ctx);
 			},
 		};
@@ -3095,42 +3193,6 @@ export class TeamRuntime {
 			if (!team.expertRounds[id]) return id;
 		}
 		throw new TeamInputError(`Team ${team.id} already has ${MAX_AUTO_CONSULT_ROUNDS} consult rounds; pass an explicit expertRoundId.`);
-	}
-
-	/**
-	 * resume 只读原轮次:只对 BLOCKED 的既有轮次开新 attempt,复用原 expertId、
-	 * 原 targetTaskIds 与原 objective,并重新校验只读资格与目标有效性。
-	 * consult 轮次按自身 kind 恢复(成员可为任意已规划角色);expert 轮次仍只认三种只读专家。
-	 */
-	private preflightExpertResume(
-		teamId: string,
-		roundId: string,
-		ctx: RuntimeContext,
-	): { tasks: DispatchTask[]; activate: () => void } {
-		const team = this.state.teams[teamId];
-		if (!team?.plan) throw new TeamInputError(`Team ${teamId} has no registered plan.`);
-		const round = team.expertRounds[roundId];
-		if (!round) throw new TeamInputError(`Unknown ExpertRound ${roundId}; resume re-runs an existing round only.`);
-		if (round.status !== "BLOCKED") throw new TeamInputError(`ExpertRound ${roundId} is ${round.status}; only a BLOCKED round can be resumed.`);
-		const kind = round.kind === "consult" ? "consult" : team.plan.memberKinds[round.expertId];
-		if (kind !== "consult" && kind !== "debugger" && kind !== "product" && kind !== "optimizer") {
-			throw new TeamInputError(`Member ${round.expertId} is not a planned read-only expert.`);
-		}
-		const expert = this.assertPlannedMemberAvailable(team, round.expertId);
-		const task = kind === "consult"
-			? this.consultDispatchTask(team, roundId, round.objective, expert)
-			: this.expertDispatchTask(team, roundId, kind, round.objective, expert, this.expertTargets(team, kind, round.targetTaskIds));
-		return {
-			tasks: [task],
-			activate: () => {
-				round.status = "RUNNING";
-				round.attempt++;
-				round.updatedAt = this.now();
-				delete round.lastIssue;
-				this.clearManualPause(team, expert.id, { type: "expert", id: round.id });
-				this.persist(ctx);
-			},
-		};
 	}
 
 	/**
@@ -3179,6 +3241,22 @@ export class TeamRuntime {
 		if (request.fromType === "review") return team.reviewRounds[request.fromId]?.reviewerId;
 		if (request.fromType === "expert") return team.expertRounds[request.fromId]?.expertId;
 		return undefined;
+	}
+
+	/**
+	 * 四类派发（execution/review/expert/consult）共用的一次性注入块：聊天板未读帖尾 +
+	 * 已答复请求，顺序与渲染只在这里定义一次；随派发落账的 seq/postIds/requestIds
+	 * 也从同一处返回，避免每个构造器各接一遍。
+	 */
+	private injections(team: TeamRecord, memberId: string): { block: string; channelSeq?: number; channelPostIds: string[]; requestIds: string[] } {
+		const tail = this.channelTail(team, memberId);
+		const answers = this.collectRequestAnswers(team, memberId);
+		return {
+			block: [channelInjectionBlock(tail.posts, memberId, tail.remaining), answeredRequestsBlock(answers)].filter(Boolean).join("\n\n"),
+			channelSeq: tail.seq,
+			channelPostIds: tail.posts.map((post) => post.id),
+			requestIds: answers.map((request) => request.id),
+		};
 	}
 
 	private collectRequestAnswers(team: TeamRecord, memberId: string): PendingRequest[] {
@@ -3487,6 +3565,8 @@ export class TeamRuntime {
 		const outcomes: Array<[string, string]> = [];
 		// answer 帖是某个回合的收尾答复：它再怎么 @ 人也不唤醒，否则一问一答会互相点火。
 		if (post.kind === "answer") return outcomes;
+		// 纯回礼帖（收到/谢谢/明白）同样不唤醒：帖子仍在板上，接收方下次派发时按游标补读。
+		if (isCourtesyPost(post.text)) return outcomes;
 		for (const mention of post.mentions) {
 			if (mention === CHANNEL_LEADER) {
 				if (post.from === CHANNEL_LEADER) continue;
@@ -4375,16 +4455,7 @@ export class TeamRuntime {
 		this.backgroundResults.clear();
 		this.runControls.clear();
 		this.runTargets.clear();
-		for (const wait of this.settleWaits.values()) wait.cancel();
-		this.settleWaits.clear();
-		for (const timer of this.parentCompletionTimers.values()) clearTimeout(timer);
-		this.parentCompletionTimers.clear();
-		if (this.parentCompletionIdleWatch) {
-			clearTimeout(this.parentCompletionIdleWatch);
-			this.parentCompletionIdleWatch = undefined;
-		}
-		this.parentCompletionQueues.clear();
-		this.queuedParentCompletions = 0;
+		this.clearRunScratch();
 		this.chatTurns.clear();
 		this.pendingChatMentions.clear();
 		this.queuedDashboardPosts.clear();
@@ -5205,6 +5276,8 @@ export class TeamRuntime {
 			if (branchEpoch === this.branchEpoch) {
 				this.pushMemberControl(teamId, member.id);
 				if (!interrupted()) this.drainPendingChatMentions(this.chatCtx ?? ctx, branchEpoch);
+				// 一次落定就是自动推进的触发点：drive 关着时只把本波通知推出去。
+				this.scheduleAdvance(teamId, this.chatCtx ?? ctx);
 			}
 		}
 	}
@@ -5481,11 +5554,18 @@ export class TeamRuntime {
 		if (!ctx.sendParentMessage || result.status === "STOPPED") return;
 		const delta = result.delta;
 		const team = this.state.teams[result.team];
-		const capturedAttempt = delta ? this.targetAttempt(team, delta.changed.type, delta.changed.id) : undefined;
+		// 自动推进开着时，逐成员的完成通知先攒进本波，由 pushDriverWave 合成一条：
+		// 一份结果只报一次，不让「本波 N 项落定」与 N 条 delta 同时落到 Leader 上下文里。
+		if (delta && this.queueDriverItem(result.team, ctx, {
+			label: `${delta.changed.type}/${delta.changed.id} → ${delta.changed.status}`,
+			summary: delta.summary,
+			details: { delta },
+		})) return;
+		const snapshot = delta ? this.targetSnapshot(result.team, { type: delta.changed.type, id: delta.changed.id }) : undefined;
 		const content = delta
 			? [
 				`Agent Team delta ${delta.team}: ${delta.changed.type}/${delta.changed.id} -> ${delta.changed.status}`,
-				`Team counts: ${Object.entries(delta.counts).map(([status, count]) => `${status}=${count}`).join(", ")}`,
+				`Team counts: ${this.countsText(delta.counts)}`,
 				delta.summary ? `Summary: ${delta.summary}` : undefined,
 				delta.requests.length ? `Requests: ${delta.requests.map((request) => `${request.kind}: ${request.text}`).join(" | ")}` : undefined,
 				delta.outputPath ? `Output file: ${delta.outputPath}` : undefined,
@@ -5504,22 +5584,14 @@ export class TeamRuntime {
 		this.queueParentCompletion(ctx, content, details, {
 			// 同一事件（同目标、同尝试、同状态、同计数）只推一次；不同尝试或不同任务各自保留。
 			signature: delta
-				? `delta:${delta.team}:${delta.changed.type}:${delta.changed.id}:${capturedAttempt ?? ""}:${delta.changed.status}:${JSON.stringify(delta.counts)}`
+				? `delta:${delta.team}:${delta.changed.type}:${delta.changed.id}:${snapshot?.attempt ?? ""}:${delta.changed.status}:${JSON.stringify(delta.counts)}`
 				: `member:${result.team}:${result.member}:${result.status}:${result.sessionId ?? ""}:${result.outputPath ?? ""}`,
 			// 推送前按任务和本次尝试复核：已被 wait 收取、团队已收尾、或该目标状态/尝试已变化则丢弃；
 			// 不按成员最新结果对象覆盖判定，避免同一成员先交 A 再交 B 时把仍有效的 A 通知冲掉。
 			revalidate: () => {
 				if (this.collectedBackgroundResults.has(result)) return undefined;
-				const live = this.state.teams[result.team];
-				if (!live) return undefined;
-				if (delta) {
-					const liveStatus = this.targetStatus(live, delta.changed.type, delta.changed.id);
-					if (liveStatus !== delta.changed.status) return undefined;
-					if (capturedAttempt !== undefined) {
-						const liveAttempt = this.targetAttempt(live, delta.changed.type, delta.changed.id);
-						if (liveAttempt !== capturedAttempt) return undefined;
-					}
-				}
+				if (!this.state.teams[result.team]) return undefined;
+				if (delta && snapshot && !this.targetUnchanged(result.team, { type: delta.changed.type, id: delta.changed.id }, snapshot)) return undefined;
 				return { content, details };
 			},
 		});
@@ -5534,38 +5606,38 @@ export class TeamRuntime {
 	private reportParentFailure(ctx: RuntimeContext, member: MemberState, error: unknown, target?: RunTarget): void {
 		if (!ctx.sendParentMessage || member.status === "STOPPED") return;
 		const message = error instanceof Error ? error.message : String(error);
+		// 自动推进开着时，失败也进本波明细（与完成通知同一条），不再另发一份。
+		if (this.queueDriverItem(member.team, ctx, {
+			label: `${target ? `${target.type}/${target.id}` : `member ${member.id}`} 失败`,
+			summary: message,
+			details: { target, error: message },
+		})) return;
 		try {
 			const label = target ? `${target.type}/${target.id}` : `member ${member.team}/${member.id}`;
 			const team = target ? this.state.teams[target.team] : undefined;
-			const changedStatus = target ? this.targetStatus(team, target.type, target.id) : undefined;
-			const capturedAttempt = target ? this.targetAttempt(team, target.type, target.id) : undefined;
+			const snapshot = target ? this.targetSnapshot(member.team, target) : undefined;
+			const changedStatus = snapshot?.status;
 			const delta = target && team && changedStatus
 				? this.deltaFor(team, { type: target.type, id: target.id, status: changedStatus }, message, [])
 				: undefined;
 			const content = [
 				`Agent Team delta ${member.team}: ${label} failed; state=${changedStatus ?? member.status}; recovery is explicit and the prompt was not replayed.`,
-				delta ? `Team counts: ${Object.entries(delta.counts).map(([status, count]) => `${status}=${count}`).join(", ")}` : undefined,
+				delta ? `Team counts: ${this.countsText(delta.counts)}` : undefined,
 				`Error: ${message}`,
 			].filter(Boolean).join("\n");
 			const details = delta ? { delta, error: message } : { target, error: message };
 			const capturedMemberStatus = member.status;
 			this.queueParentCompletion(ctx, content, details, {
 				signature: target
-					? `failure:${member.team}:${target.type}:${target.id}:${capturedAttempt ?? ""}:${changedStatus ?? ""}:${message}`
+					? `failure:${member.team}:${target.type}:${target.id}:${snapshot?.attempt ?? ""}:${changedStatus ?? ""}:${message}`
 					: `failure:${member.team}:${member.id}:${capturedMemberStatus}:${message}`,
 				revalidate: () => {
 					const live = this.state.teams[member.team];
 					if (!live) return undefined;
 					const liveMember = live.members[member.id];
 					if (!liveMember || liveMember.status === "STOPPED") return undefined;
-					if (target) {
-						if (changedStatus !== undefined && this.targetStatus(live, target.type, target.id) !== changedStatus) {
-							return undefined;
-						}
-						if (capturedAttempt !== undefined && this.targetAttempt(live, target.type, target.id) !== capturedAttempt) {
-							return undefined;
-						}
-					} else if (liveMember.status !== capturedMemberStatus) {
+					if (target && snapshot && !this.targetUnchanged(member.team, target, snapshot)) return undefined;
+					if (!target && liveMember.status !== capturedMemberStatus) {
 						return undefined;
 					}
 					return { content, details };
@@ -5921,44 +5993,257 @@ export class TeamRuntime {
 	 * fixPrompt/lastIssue、释放 ownership 并解锁下游；FIX_REQUIRED 写入 fixPrompt/lastIssue
 	 * 且保持 owned paths 锁，由下次 run 作为同一任务的新 attempt 执行。
 	 */
-	private verifyResult(
-		teamId: string,
-		taskId: string,
-		verdict: TaskVerdict,
-		fixPrompt: string | undefined,
-		ctx: RuntimeContext,
-	): RuntimeToolResult {
+	/**
+	 * Leader 直审（可批量）：一次给一批 SUBMITTED 任务同一个判定。整批先校验后落盘，
+	 * 任何一个目标不是 SUBMITTED 就整批拒绝，不会出现半批生效。
+	 * 判定后交给自动推进：显式判定已经接管，旧的失败暂停随之清除。
+	 */
+	private verifyResult(teamId: string, params: ToolParams, ctx: RuntimeContext): RuntimeToolResult {
 		const team = this.state.teams[teamId];
 		if (!team?.plan) throw new TeamInputError(`verify requires a registered plan for team ${teamId}.`);
-		const task = team.executionTasks[taskId];
-		if (!task) throw new TeamInputError(`Unknown execution task ${teamId}/${taskId}.`);
-		if (task.status !== "SUBMITTED") {
-			throw new TeamInputError(`Task ${taskId} is ${task.status}; verify only decides SUBMITTED tasks.`);
+		const verdict = params.verdict as TaskVerdict;
+		const ids = [...new Set([...(params.taskIds ?? []), ...(params.taskId ? [params.taskId] : [])])];
+		const tasks = ids.map((id) => {
+			const task = team.executionTasks[id];
+			if (!task) throw new TeamInputError(`Unknown execution task ${teamId}/${id}.`);
+			return task;
+		});
+		const wrong = tasks.filter((task) => task.status !== "SUBMITTED");
+		if (wrong.length > 0) {
+			throw new TeamInputError(`verify only decides SUBMITTED tasks: ${wrong.map((task) => `${task.id} is ${task.status}`).join(", ")}.`);
 		}
-		task.status = verdict;
-		task.updatedAt = this.now();
-		if (verdict === "FIX_REQUIRED") {
-			task.fixPrompt = fixPrompt;
-			task.lastIssue = fixPrompt;
-		} else {
-			delete task.fixPrompt;
-			delete task.lastIssue;
-			this.refreshReadyTasks(team);
+		for (const task of tasks) {
+			task.status = verdict;
+			task.updatedAt = this.now();
+			if (verdict === "FIX_REQUIRED") {
+				task.fixPrompt = params.fixPrompt;
+				task.lastIssue = params.fixPrompt;
+			} else {
+				delete task.fixPrompt;
+				delete task.lastIssue;
+			}
 		}
+		if (verdict === "VERIFIED") this.refreshReadyTasks(team);
+		this.clearDriverPause(team);
 		this.persist(ctx);
 		// verify 不改变成员状态；仍刷新一次成员卡片，保持 Dashboard 目标/控件快照与真实状态一致。
-		this.pushMemberControl(teamId, task.memberId);
+		for (const task of tasks) this.pushMemberControl(teamId, task.memberId);
 		const unlocked = Object.values(team.executionTasks)
-			.filter((candidate) => candidate.status === "READY" && candidate.dependsOn.includes(taskId))
+			.filter((candidate) => candidate.status === "READY" && candidate.dependsOn.some((id) => ids.includes(id)))
 			.map((candidate) => candidate.id)
 			.sort();
+		const list = ids.join(", ");
+		const fix = params.fixPrompt ?? "";
 		const text = verdict === "VERIFIED"
-			? `Verified ${taskId} (Leader verdict). Owned paths released.${unlocked.length > 0 ? ` Now READY: ${unlocked.join(", ")}.` : ""}`
-			: `FIX_REQUIRED ${taskId}: ${fixPrompt && fixPrompt.length > 200 ? `${fixPrompt.slice(0, 200)}…` : fixPrompt}. Owned paths stay locked; call run {taskId} for attempt ${task.attempt + 1}.`;
+			? `Verified ${list} (Leader verdict). Owned paths released.${unlocked.length > 0 ? ` Now READY: ${unlocked.join(", ")}.` : ""}`
+			: `FIX_REQUIRED ${list}: ${fix.length > 200 ? `${fix.slice(0, 200)}…` : fix}. Owned paths stay locked; call run {taskId} for the next attempt.`;
+		this.scheduleAdvance(teamId, ctx);
 		return {
 			content: [{ type: "text", text }],
 			details: { action: "verify", warning: this.persistenceWarning(ctx) },
 		};
+	}
+
+	/** drive：团队级自动推进开关（随 TeamState 持久化）。开时清失败暂停并立即推进一次。 */
+	private driveResult(teamId: string, on: boolean, ctx: RuntimeContext): RuntimeToolResult {
+		const team = this.state.teams[teamId];
+		if (!team?.plan) throw new TeamInputError(`drive requires a registered plan for team ${teamId}.`);
+		team.driver = { on };
+		this.persist(ctx);
+		if (!on) {
+			return {
+				content: [{ type: "text", text: `Automatic dispatch OFF for ${teamId}. Running members keep running; nothing new is dispatched until you call run/parallel yourself.` }],
+				details: { action: "drive", warning: this.persistenceWarning(ctx) },
+			};
+		}
+		const { batches } = runnableBatches(team);
+		this.scheduleAdvance(teamId, ctx);
+		return {
+			content: [{
+				type: "text",
+				text: `Automatic dispatch ON for ${teamId}. Runtime dispatches READY batches in dependency order, waits for your verdict on each submitted batch, and pauses on the first FIX_REQUIRED/BLOCKED/REPORT_INVALID.${batches.length > 0 ? ` Runnable now: ${batches.map((batch) => batch.join(" + ")).join(", ")}.` : " Nothing runnable right now."}`,
+			}],
+			details: { action: "drive", warning: this.persistenceWarning(ctx) },
+		};
+	}
+
+	/** 任何显式推进（verify/run/parallel/resume/stop）都清掉自动推进的失败暂停：人已经接管。 */
+	private clearDriverPause(team: TeamRecord): void {
+		if (team.driver?.paused) delete team.driver.paused;
+	}
+
+	/**
+	 * 落定后的自动推进。一个团队同一时刻只跑一轮：advancing 防重入，
+	 * 期间再来的落定记进 advanceAgain，本轮结束后补跑，不会丢也不会一起挤。
+	 * 顺序固定：先推本波通知，再判失败暂停，最后按依赖顺序派下一批。
+	 * drive 关着时只推本波通知，不做任何派发（旧的手动循环行为完全不变）。
+	 */
+	private scheduleAdvance(teamId: string, ctx: RuntimeContext): void {
+		this.advanceCtx.set(teamId, ctx);
+		if (this.advanceTimers.has(teamId)) return;
+		const timer = setTimeout(() => {
+			this.advanceTimers.delete(teamId);
+			if (this.advancing.has(teamId)) {
+				this.advanceAgain.add(teamId);
+				return;
+			}
+			const queued = this.advanceCtx.get(teamId) ?? ctx;
+			void this.advanceTeam(teamId, queued);
+		}, 0);
+		timer.unref?.();
+		this.advanceTimers.set(teamId, timer);
+	}
+
+	private async advanceTeam(teamId: string, ctx: RuntimeContext): Promise<void> {
+		const team = this.state.teams[teamId];
+		if (!team?.plan) return;
+		if (this.advancing.has(teamId)) {
+			this.advanceAgain.add(teamId);
+			return;
+		}
+		this.advancing.add(teamId);
+		try {
+			const submitted = Object.values(team.executionTasks)
+				.filter((task) => task.status === "SUBMITTED")
+				.sort((a, b) => a.id.localeCompare(b.id));
+			this.pushDriverNotices(team, ctx, team.driver?.on ? submitted : []);
+			if (!team.driver?.on || team.driver.paused) return;
+			if (this.pauseOnFailure(team, ctx)) return;
+			// 循环只为把同一时刻多个互不作冲的批一次派完；每个批派出去立刻变 RUNNING,
+			// 所以下一圈不会重复选中同一批任务。
+			for (let guard = 0; guard < MAX_PARALLEL_TASKS; guard++) {
+				const batch = this.nextDispatchableBatch(team);
+				if (!batch) break;
+				await this.dispatchBatch(team, batch, ctx);
+			}
+		} catch (error) {
+			// 自动派发失败不重放、不改任何目标状态：停住并说明原因，等 Leader 显式处理。
+			this.pauseDriver(team, "failure", error instanceof Error ? error.message : String(error), [], ctx);
+		} finally {
+			this.advancing.delete(teamId);
+			if (this.advanceAgain.delete(teamId)) this.scheduleAdvance(teamId, this.advanceCtx.get(teamId) ?? ctx);
+		}
+	}
+
+	/** 下一批可自动派发的任务：成员空闲、无人为暂停、没有被运行中目标占着。 */
+	private nextDispatchableBatch(team: TeamRecord): string[] | undefined {
+		const { batches } = runnableBatches(team);
+		return batches.find((batch) => batch.every((id) => {
+			const task = team.executionTasks[id];
+			const key = memberKey(team.id, task.memberId);
+			return !this.active.has(key) && !this.runTargets.has(key) && !this.chatTurns.has(key) && !this.manualPauseFor(team, task.memberId);
+		}));
+	}
+
+	private async dispatchBatch(team: TeamRecord, batch: string[], ctx: RuntimeContext): Promise<void> {
+		await this.execute(
+			batch.length > 1
+				? { action: "parallel", team: team.id, taskIds: batch, background: true }
+				: { action: "run", team: team.id, taskId: batch[0], background: true },
+			ctx,
+		);
+	}
+
+	/** 失败即暂停：FIX_REQUIRED/BLOCKED/REPORT_INVALID 都停下，不自行重试、不跳过。 */
+	private pauseOnFailure(team: TeamRecord, ctx: RuntimeContext): boolean {
+		const failed = Object.values(team.executionTasks)
+			.filter((task) => ["FIX_REQUIRED", "BLOCKED", "REPORT_INVALID"].includes(task.status))
+			.sort((a, b) => a.id.localeCompare(b.id));
+		if (failed.length === 0) return false;
+		const kind: DriverState["paused"]["kind"] = failed.some((task) => task.status === "REPORT_INVALID")
+			? "invalid"
+			: failed.some((task) => task.status === "BLOCKED") ? "blocked" : "failure";
+		this.pauseDriver(team, kind, failed.map((task) => `${task.id}=${task.status}`).join(", "), failed.map((task) => task.id), ctx);
+		return true;
+	}
+
+	private pauseDriver(
+		team: TeamRecord,
+		kind: DriverState["paused"]["kind"],
+		reason: string,
+		tasks: string[],
+		ctx: RuntimeContext,
+	): void {
+		if (!team.driver?.on) return;
+		team.driver.paused = { kind, reason, at: this.now(), tasks: [...tasks] };
+		this.persist(ctx);
+		// 失败的具体报错已由 reportParentFailure / 本波明细给出，这里只说「停在哪、下一步怎么走」。
+		const next = kind === "failure"
+			? `处理：agent_team {action:"resume", taskId:"<id>"} 或 {action:"run", taskId:"<id>"}（同会话续跑只发增量），弄好后再 drive {on:true} 继续自动派发。`
+			: `自动推进不会自行重试、也不会跳过。处理：<id> 用 resume/run 重开 attempt，或 verify {verdict:"FIX_REQUIRED", fixPrompt:"..."} 写入返工要求，然后再 drive {on:true}。`;
+		this.queueParentCompletion(
+			ctx,
+			[
+				`Agent Team 自动推进已暂停 ${team.id}：${reason}。`,
+				next,
+				`全局计数：${this.countsText(this.taskCounts(team))}`,
+			].join("\n"),
+			{ driver: { team: team.id, paused: { kind, reason, tasks } } },
+			{ signature: `driver-pause:${team.id}:${kind}:${tasks.join(",")}:${reason}` },
+		);
+	}
+
+	/**
+	 * 本波通知：一条消息只说一次。落定明细与「批量待验」合成同一条，
+	 * 并带上可直接复制的批量验收调用；没有新东西就不发（签名同样只保一次）。
+	 */
+	private pushDriverNotices(team: TeamRecord, ctx: RuntimeContext, submitted: ExecutionTask[]): void {
+		const items = this.driverWaves.get(team.id) ?? [];
+		this.driverWaves.delete(team.id);
+		// 只点名本次新落定、还没要求过验收的 attempt：同一次 flush 里换了波次也不重复催。
+		const announced = this.announcedSubmitted.get(team.id) ?? new Set<string>();
+		this.announcedSubmitted.set(team.id, announced);
+		const pending = submitted.filter((task) => !announced.has(`${task.id}#${task.attempt}`));
+		// 已离开 SUBMITTED 的旧条目顺手清掉，避免集合跟着会话无界增长。
+		for (const key of [...announced]) {
+			const [id, attempt] = key.split("#");
+			const task = id ? team.executionTasks[id] : undefined;
+			if (!task || `${task.id}#${task.attempt}` !== key) announced.delete(key);
+		}
+		if (items.length === 0 && pending.length === 0) return;
+		const lines: string[] = [];
+		if (items.length > 0) {
+			lines.push(`Agent Team ${team.id} 本波 ${items.length} 项落定：`);
+			for (const item of items) lines.push(`- ${item.label}${item.summary ? `：${item.summary.slice(0, 300)}` : ""}`);
+		}
+		if (pending.length > 0) {
+			const ids = pending.map((task) => `"${task.id}"`).join(", ");
+			// 只给可复制的调用，不再逐任务重列一遍明细：每个目标的结论已由它自己那一波的落定行报过。
+			lines.push(`批量待验（agent_team {action:"verify", taskIds:[${ids}], verdict:"VERIFIED"}；需要返工就 verdict:"FIX_REQUIRED" 并给 fixPrompt）：${pending.map((task) => `${task.id} attempt ${task.attempt}`).join("、")}。`);
+		}
+		lines.push(`全局计数：${this.countsText(this.taskCounts(team))}`);
+		for (const task of pending) announced.add(`${task.id}#${task.attempt}`);
+		this.queueParentCompletion(
+			ctx,
+			lines.join("\n"),
+			{ driver: { team: team.id, items: items.map((item) => item.details), submitted: pending.map((task) => task.id) } },
+			{
+				signature: `driver-wave:${team.id}:${items.map((item) => item.label).join("|")}:${pending.map((task) => `${task.id}:${task.attempt}`).join(",")}`,
+			},
+		);
+	}
+
+	/** 自动推进开着时把本次结果并入本波明细；true 表示已由波次通知接管，不再单独推送。 */
+	private queueDriverItem(teamId: string, ctx: RuntimeContext, item: DriverWaveItem): boolean {
+		if (!this.state.teams[teamId]?.driver?.on) return false;
+		const items = this.driverWaves.get(teamId) ?? [];
+		items.push(item);
+		this.driverWaves.set(teamId, items);
+		this.scheduleAdvance(teamId, ctx);
+		return true;
+	}
+
+	/** 等待自动推进跑完（测试与对照脚本用；正常调用方不需要）。 */
+	async whenQuiet(teamId?: string): Promise<void> {
+		for (let attempt = 0; attempt < 200; attempt++) {
+			const timed = teamId ? this.advanceTimers.has(teamId) : this.advanceTimers.size > 0;
+			const running = teamId ? this.advancing.has(teamId) : this.advancing.size > 0;
+			if (!timed && !running) return;
+			await new Promise<void>((resolve) => {
+				// 不用 unref：这里靠它把事件循环挂到推进真正跑完（只给测试与对照脚本用）。
+				setTimeout(resolve, 1);
+			});
+		}
 	}
 
 	/**
@@ -6005,6 +6290,17 @@ export class TeamRuntime {
 		if (!request) throw new TeamInputError(`Unknown pending request ${teamId}/${requestId}.`);
 		if (request.status !== "OPEN") {
 			throw new TeamInputError(`Request ${requestId} is ${request.status}; only OPEN requests can be answered.`);
+		}
+		// 有序：同一发起者的问题按提出顺序答复。前面还有 OPEN 就先答前面那条，
+		// 否则成员收到的答案顺序会与它提问的顺序不一致（尤其多个任务并发提问时）。
+		const source = this.requestSourceMemberId(team!, request);
+		const index = team!.pendingRequests.indexOf(request);
+		const earlier = team!.pendingRequests.find((candidate, at) =>
+			at < index &&
+			candidate.status === "OPEN" &&
+			(source ? this.requestSourceMemberId(team!, candidate) === source : candidate.fromType === request.fromType && candidate.fromId === request.fromId));
+		if (earlier) {
+			throw new TeamInputError(`Request ${requestId} is out of order: earlier request ${earlier.id} from the same source is still OPEN. Answer or resolve ${earlier.id} first.`);
 		}
 		request.status = "ANSWERED";
 		request.answer = answer;
@@ -6520,21 +6816,19 @@ export class TeamRuntime {
 		for (const member of Object.values(members)) memberCounts[member.status] = (memberCounts[member.status] ?? 0) + 1;
 		const current: TeamStatusSummary["current"] = [];
 		const blocked: TeamStatusSummary["blocked"] = [];
-		if (team) {
-			for (const task of Object.values(team.executionTasks)) {
-				if (!["PENDING", "READY", "VERIFIED", "CANCELED"].includes(task.status)) {
-					current.push({ type: "execution", id: task.id, memberId: task.memberId, status: task.status });
-				}
-				if (["BLOCKED", "FIX_REQUIRED", "REPORT_INVALID"].includes(task.status)) blocked.push({ id: task.id, status: task.status, issue: task.lastIssue });
+		for (const task of Object.values(team.executionTasks)) {
+			if (!["PENDING", "READY", "VERIFIED", "CANCELED"].includes(task.status)) {
+				current.push({ type: "execution", id: task.id, memberId: task.memberId, status: task.status });
 			}
-			for (const round of Object.values(team.reviewRounds)) {
-				if (round.status !== "COMPLETED") current.push({ type: "review", id: round.id, memberId: round.reviewerId, status: round.status });
-				if (round.status === "BLOCKED" || round.status === "REPORT_INVALID") blocked.push({ id: round.id, status: round.status, issue: round.lastIssue });
-			}
-			for (const round of Object.values(team.expertRounds)) {
-				if (round.status !== "COMPLETED") current.push({ type: "expert", id: round.id, memberId: round.expertId, status: round.status });
-				if (round.status === "BLOCKED" || round.status === "REPORT_INVALID") blocked.push({ id: round.id, status: round.status, issue: round.lastIssue });
-			}
+			if (["BLOCKED", "FIX_REQUIRED", "REPORT_INVALID"].includes(task.status)) blocked.push({ id: task.id, status: task.status, issue: task.lastIssue });
+		}
+		for (const round of Object.values(team.reviewRounds)) {
+			if (round.status !== "COMPLETED") current.push({ type: "review", id: round.id, memberId: round.reviewerId, status: round.status });
+			if (round.status === "BLOCKED" || round.status === "REPORT_INVALID") blocked.push({ id: round.id, status: round.status, issue: round.lastIssue });
+		}
+		for (const round of Object.values(team.expertRounds)) {
+			if (round.status !== "COMPLETED") current.push({ type: "expert", id: round.id, memberId: round.expertId, status: round.status });
+			if (round.status === "BLOCKED" || round.status === "REPORT_INVALID") blocked.push({ id: round.id, status: round.status, issue: round.lastIssue });
 		}
 		const summary: TeamStatusSummary = {
 			team: teamId,
@@ -6549,8 +6843,8 @@ export class TeamRuntime {
 		const channel = summary.channel;
 		const lines = [
 			`Team ${teamId}: members=${Object.keys(members).length}${summary.planRevision ? ` planRevision=${summary.planRevision}` : " legacy-state (dispatch disabled)"}`,
-			`Member counts: ${Object.entries(memberCounts).map(([status, count]) => `${status}=${count}`).join(", ") || "none"}`,
-			`Task counts: ${Object.entries(summary.taskCounts).map(([status, count]) => `${status}=${count}`).join(", ") || "none"}`,
+			`Member counts: ${this.countsText(memberCounts) || "none"}`,
+			`Task counts: ${this.countsText(summary.taskCounts) || "none"}`,
 			...(() => {
 				if (!team) return [];
 				const { batches, queued } = runnableBatches(team);

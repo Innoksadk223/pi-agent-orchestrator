@@ -32,6 +32,7 @@ const SAMPLE: Record<string, unknown> = {
 	background: true,
 	timeout: 1_000,
 	auto: true,
+	on: true,
 	full: true,
 	message: "正文",
 	requestId: "execution:task-a:1",

@@ -169,6 +169,39 @@ export function channelPostsSince(posts: readonly ChannelPost[], seq: number, li
 	return posts.filter((post) => post.seq > seq).slice(-size);
 }
 
+/**
+ * 纯致谢/回执的词表：去掉提及、标点与表情之后，整帖只剩这些词就是回礼帖。
+ * 按词逐个剥（收到/谢谢你/辛苦了 都是可拼的组合），词表顺序不影响结果。
+ */
+const COURTESY_WORDS = [
+	"谢谢你", "谢谢", "多谢", "感谢", "辛苦了", "辛苦", "收到", "明白", "了解", "知道",
+	"好的", "好吧", "没问题", "可以", "是的", "对的", "行", "好", "嗯", "了", "的", "啊", "呀",
+	"thankyou", "thanks", "thank", "okay", "okey", "ok", "thx", "ack", "gotit", "roger", "noted",
+	"cool", "nice", "great", "perfect",
+];
+
+/**
+ * 一条帖是不是纯回礼（致谢/回执）。是就不唤醒任何人：一句「收到，谢谢」叫醒对方、
+ * 对方再回一句「不客气」，两个回合什么信息也没增加，只烧 token。帖子照旧落在板上，
+ * 接收方下次显式派发时按游标补读，信息不会丢。
+ * 判据从严：去干浮之后还剩别的字（带问题、带要求、带结论）就不是回礼帖。
+ */
+export function isCourtesyPost(text: string): boolean {
+	const stripped = text
+		.replace(new RegExp(`${MENTION_HEAD}${MENTION_TOKEN}`, "gu"), " ")
+		.replace(/[\s\p{P}\p{S}]+/gu, "")
+		.toLowerCase();
+	if (stripped.length === 0) return true;
+	if (stripped.length > 24) return false;
+	let rest = stripped;
+	for (let guard = 0; guard < 12 && rest.length > 0; guard++) {
+		const word = COURTESY_WORDS.find((candidate) => rest.startsWith(candidate));
+		if (!word) return false;
+		rest = rest.slice(word.length);
+	}
+	return rest.length === 0;
+}
+
 /** 统一换行：帖子正文可能来自 CRLF 环境的文件片段，渲染时按逻辑行处理。 */
 function normalizeNewlines(text: string): string {
 	return text.replace(/\r\n?/gu, "\n");

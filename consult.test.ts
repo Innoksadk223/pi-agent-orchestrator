@@ -439,14 +439,15 @@ test("consult has its own one-line construction instead of the expert template",
 		1,
 		"consult 短问答构造只有一处",
 	);
+	// 首次派发与 resume 现在同属一个只读轮次 preflight：每个构造只有一处调用点。
 	assert.equal(
 		(RUNTIME_SOURCE.match(/this\.expertDispatchTask\(/gu) ?? []).length,
-		2,
+		1,
 		"expert 首次派发与 resume 共用同一构造",
 	);
 	assert.equal(
 		(RUNTIME_SOURCE.match(/this\.consultDispatchTask\(/gu) ?? []).length,
-		2,
+		1,
 		"consult 首次派发与 resume 共用同一构造",
 	);
 	assert.equal(

@@ -1,4 +1,5 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -100,12 +101,27 @@ const PANE_IDENTITY_OFF: Record<string, undefined> = {
 };
 
 /**
+ * pi 的会话查找按 `path.resolve(cwd)` 精确比对且不解析符号链接。macOS 的 /var 与
+ * /private/var 因此会被当成两个不同目录：种好的会话次次都“找不到”，成员会话
+ * 永远无法续跑，doctor 也会在会话恢复上失败。所有交给 pi 的 cwd（种子、子进程、
+ * 会话目录名、按 cwd 列会话）都先过这里，统一成真实路径。
+ */
+export function canonicalCwd(path: string): string {
+	try {
+		return realpathSync.native(path);
+	} catch {
+		return path;
+	}
+}
+
+/**
  * 成员会话单独存放。pi 默认把会话写进 ~/.pi/agent/sessions/<cwd>/，Alma 会给 herdr 窗格
  * 取该目录里「窗格启动之后最近写入」的会话当窗格会话；成员会话混在里面，窗格就跳到成员
  * 对话（连对话内容一起变）。路径按 cwd 固定，配合 --session-id 仍能恢复同一个会话文件。
  */
 export function memberSessionDir(cwd: string): string {
-	const encoded = `--${cwd.replace(/^[/\\]+|[/\\]+$/g, "").replace(/[/\\]+/g, "-")}--`;
+	const canonical = canonicalCwd(cwd);
+	const encoded = `--${canonical.replace(/^[/\\]+|[/\\]+$/g, "").replace(/[/\\]+/g, "-")}--`;
 	return join(homedir(), ".pi", "agent", "agent-team-sessions", encoded);
 }
 
@@ -327,13 +343,16 @@ export class PiCompatibilityAdapter {
 		const sessionDir = await mkdtemp(join(tmpdir(), "pi-agent-team-doctor-"));
 		const sessionId = randomUUID();
 		const sessionName = `pi-agent-team-doctor-${randomUUID()}`;
+		// 种子与子进程必须用同一个真实路径：pi 按 resolvePath(cwd) 精确比对会话头里的 cwd，
+		// /var 与 /private/var 这种符号链接写法会被当成两个目录，会话就“找不到”。
+		const canonical = canonicalCwd(cwd);
 		const SessionManager = (PiCore as Record<string, unknown>).SessionManager as {
 			create(cwd: string, sessionDir?: string, options?: { id?: string }): {
 				appendMessage(message: unknown): string;
 				appendSessionInfo(name: string): string;
 			};
 		};
-		const seed = SessionManager.create(cwd, sessionDir, { id: sessionId });
+		const seed = SessionManager.create(canonical, sessionDir, { id: sessionId });
 		// 种子只能是 user 消息：assistant 消息自带 provider/model，恢复时 pi 还原不出这个假模型，
 		// 就往 stderr 打 "Could not restore model ..."，RpcClient 再把子进程 stderr 原样写进主 Pi
 		// 终端（糊在输入框上）。doctor 只验会话 id/名称的恢复，不需要模型。
@@ -358,7 +377,7 @@ export class PiCompatibilityAdapter {
 		let first: RpcClientLike | undefined;
 		let second: RpcClientLike | undefined;
 		try {
-			first = this.factory({ cliPath: preflight.cliPath, cwd, args, env: PANE_IDENTITY_OFF });
+			first = this.factory({ cliPath: preflight.cliPath, cwd: canonical, args, env: PANE_IDENTITY_OFF });
 			await first.start();
 			const firstState = await first.getState();
 			if (firstState.sessionId !== sessionId) {
@@ -368,7 +387,7 @@ export class PiCompatibilityAdapter {
 			await first.stop();
 			first = undefined;
 
-			second = this.factory({ cliPath: preflight.cliPath, cwd, args, env: PANE_IDENTITY_OFF });
+			second = this.factory({ cliPath: preflight.cliPath, cwd: canonical, args, env: PANE_IDENTITY_OFF });
 			await second.start();
 			const restored = await second.getState();
 			if (restored.sessionId !== sessionId || restored.sessionName !== sessionName) {
@@ -415,7 +434,9 @@ export class PiCompatibilityAdapter {
 		};
 		try {
 			if (!this.factory) throw new CompatibilityError(this.failure("RPC_CLIENT_MISSING", "RpcClient is unavailable."));
-			const restored = await this.sessionExists(member.cwd, member.sessionId);
+			// 会员会话查找与启动都用同一个真实路径：pi 不解析符号链接，两种写法会永远“找不到”。
+			const cwd = canonicalCwd(member.cwd);
+			const restored = await this.sessionExists(cwd, member.sessionId);
 			// Only pass --session-id when a session file for that id already exists in the
 			// member session dir. Passing a fresh id makes the pi CLI print a stderr warning
 			// ("No project session found with id '...'; creating a new session with that id.")
@@ -427,7 +448,7 @@ export class PiCompatibilityAdapter {
 				"--thinking",
 				member.thinking,
 				"--session-dir",
-				memberSessionDir(member.cwd),
+				memberSessionDir(cwd),
 			];
 			const capabilities = await this.memberCapabilities();
 			// 显式工具白名单在启动时追加聊天板工具:不改持久化的角色书/工具配置(configHash 不变),
@@ -454,7 +475,7 @@ export class PiCompatibilityAdapter {
 			if (member.channel) args.push("--extension", member.channel.extension);
 			const rawClient = this.factory({
 				cliPath,
-				cwd: member.cwd,
+				cwd,
 				env: {
 					...PANE_IDENTITY_OFF,
 					PI_AGENT_TEAM_MEMBER: "1",

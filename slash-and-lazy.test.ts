@@ -412,7 +412,7 @@ test("AgentTeamParams is under 5560 serialized chars with the same fields, requi
 	assert.deepEqual(Object.keys(schema.properties), [
 		"action", "team", "member", "plan", "expectedRevision", "validateOnly",
 		"taskId", "taskIds", "reviewRoundId", "verdict", "fixPrompt", "expertRoundId", "expertId", "objective",
-		"full", "background", "timeout", "auto", "message", "requestId", "answer", "since", "limit",
+		"full", "background", "timeout", "auto", "on", "message", "requestId", "answer", "since", "limit",
 	]);
 	assert.deepEqual(schema.properties.member.required, ["id"]);
 	// reviewerId 可选：缺省时 Leader 用 verify 直接终裁。
@@ -423,7 +423,7 @@ test("AgentTeamParams is under 5560 serialized chars with the same fields, requi
 	assert.deepEqual(schema.properties.plan.properties.tasks.items.required, ["id", "memberId", "objective", "ownedPaths", "acceptance"]);
 	assert.deepEqual(schema.properties.action.enum, [
 		"plan", "run", "parallel", "review", "verify", "expert", "consult", "wait", "status", "stop", "kill", "cancel",
-		"close", "set-model", "set-auto", "steer", "pause", "resume", "answer-request", "resolve-request",
+		"close", "set-model", "set-auto", "drive", "steer", "pause", "resume", "answer-request", "resolve-request",
 		"post", "read",
 	]);
 	assert.deepEqual(schema.properties.plan.properties.members.items.properties.kind.enum, [
@@ -448,6 +448,10 @@ test("AgentTeamParams is under 5560 serialized chars with the same fields, requi
 	assert.doesNotThrow(() => Value.Parse(AgentTeamParams, { action: "verify", taskId: "task-a", verdict: "VERIFIED" }));
 	assert.doesNotThrow(() => Value.Parse(AgentTeamParams, { action: "verify", taskId: "task-a", verdict: "FIX_REQUIRED", fixPrompt: "修复" }));
 	assert.throws(() => Value.Parse(AgentTeamParams, { action: "verify", taskId: "task-a", verdict: "MAYBE" }));
+	// 批量验收与自动推进的 transport 形状。
+	assert.doesNotThrow(() => Value.Parse(AgentTeamParams, { action: "verify", taskIds: ["task-a", "task-b"], verdict: "VERIFIED" }));
+	assert.doesNotThrow(() => Value.Parse(AgentTeamParams, { action: "drive", on: true }));
+	assert.throws(() => Value.Parse(AgentTeamParams, { action: "drive", on: "yes" }));
 });
 
 // ---------------------------------------------------------------------------

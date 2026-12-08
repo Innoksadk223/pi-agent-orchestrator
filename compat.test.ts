@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { memberSessionDir, PiCompatibilityAdapter, type AdapterOverrides, type RpcClientLike } from "./compat.ts";
+import { canonicalCwd, memberSessionDir, PiCompatibilityAdapter, type AdapterOverrides, type RpcClientLike } from "./compat.ts";
 
 // 能力发现默认读真实 agent 目录；契约测试指向不存在的目录以保持确定性。
 const NO_CAPABILITIES = { agentDir: "/nonexistent/pi-agent-team-test-agent-dir" };
@@ -296,5 +296,43 @@ test("member children do not inherit the herdr pane identity", async () => {
 	} finally {
 		delete process.env.HC_TERMINAL_ID;
 		delete process.env.HERDR_PANE_ID;
+	}
+});
+
+test("symlinked cwd is canonicalised once for session dir, resume probe and child cwd", async () => {
+	// pi 按 path.resolve(cwd) 精确比对会话头里的 cwd，不解析符号链接：macOS 的 /var 与
+	// /private/var 会被当成两个目录，结果是既有会话永远找不到、成员永远新开会话。
+	const real = await mkdtemp(join(tmpdir(), "canonical-cwd-"));
+	const link = `${real}-link`;
+	await symlink(real, link);
+	try {
+		assert.equal(canonicalCwd(link), canonicalCwd(real), "symlink 与真实路径指向同一目录");
+		assert.notEqual(canonicalCwd(link), link, "符号链接写法被换成真实路径");
+		assert.equal(memberSessionDir(link), memberSessionDir(real), "两种写法落在同一个成员会话目录");
+
+		let probed: { cwd: string; sessionDir?: string } | undefined;
+		let args: string[] = [];
+		const adapter = new PiCompatibilityAdapter({
+			version: "1.8.0",
+			cliPath: "/fake/pi",
+			capabilityOptions: NO_CAPABILITIES,
+			factory: (options) => {
+				args = options.args ?? [];
+				return fakeClient();
+			},
+			listSessions: async (cwd, sessionDir) => {
+				probed = { cwd, sessionDir };
+				return [];
+			},
+		});
+		const handle = await adapter.createMemberClient({ ...BASE_MEMBER, cwd: link, sessionId: "s-canonical" });
+		const canonical = canonicalCwd(real);
+		assert.equal(probed?.cwd, canonical, "探测用真实路径");
+		assert.equal(probed?.sessionDir, memberSessionDir(canonical), "会话目录按真实路径命名");
+		assert.equal(args[args.indexOf("--session-dir") + 1], memberSessionDir(canonical), "子进程用同一个会话目录");
+		await handle.cleanupPrompt();
+	} finally {
+		await rm(link, { force: true });
+		await rm(real, { recursive: true, force: true });
 	}
 });

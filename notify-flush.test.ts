@@ -548,3 +548,75 @@ test("10. 回归④：reportParentFailure 走统一队列，有效错误在 sett
 		await runtime.shutdown(ctx);
 	}
 });
+
+test("11. drive 关闭时后台完成只推 delta：不掺自动推进提示，details 仍是单条 delta", async () => {
+	const { runtime, compatibility, ctx } = await setup(() => true);
+	compatibility.outputsByMember["coder-a"] = ["<report>\nstatus: SUBMITTED\nsummary: 只有 delta\n</report>"];
+	try {
+		await runtime.execute({ action: "run", taskId: "task-a", background: true }, ctx);
+		await waitFor(() => ctx.messages.length === 1, "single delta");
+		assert.equal(ctx.messages.length, 1, "一条完成只推一条消息");
+		assert.deepEqual(Object.keys(ctx.messages[0]!.details as object), ["delta"], "details 只有 delta");
+		assert.match(ctx.messages[0]!.content, /execution\/task-a -> SUBMITTED/u);
+		// 自动推进的提示只在 drive 开着时出现；关闭时不得混进完成通知。
+		assert.doesNotMatch(ctx.messages[0]!.content, /本波|批量待验|自动推进已暂停/u);
+	} finally {
+		await runtime.shutdown(ctx);
+	}
+});
+
+test("12. 并行完成合并成一条 follow-up：条数与逐条顺序都按派发先后", async () => {
+	let idle = false;
+	const compatibility = new FakeCompatibility();
+	const runtime = new TeamRuntime(compatibility, () => NOW, undefined, () => ({
+		prepare: async () => ({ opened: true, team: "default", members: 2 }),
+		syncRoster: () => {},
+		attachMember: () => ({ write: () => {}, close: () => {} }),
+		updateMember: () => {},
+		closeMember: () => {},
+		publishCommunication: () => {},
+		publishChannelPost: () => {},
+		shutdown: async () => {},
+	} as any));
+	const ctx = makeCtx({ isIdle: () => idle });
+	await runtime.execute({
+		action: "plan",
+		plan: {
+			team: "default",
+			members: [
+				{ id: "coder-a", role: "实现 A", kind: "coder", instructions: "只改 src/a" },
+				{ id: "coder-b", role: "实现 B", kind: "coder", instructions: "只改 src/b" },
+			],
+			tasks: [
+				{ id: "task-a", memberId: "coder-a", objective: "做 A", ownedPaths: ["src/a"], acceptance: ["A 通过"] },
+				{ id: "task-b", memberId: "coder-b", objective: "做 B", ownedPaths: ["src/b"], acceptance: ["B 通过"] },
+			],
+			acceptance: ["全部通过"],
+		},
+	}, ctx);
+	compatibility.outputsByMember["coder-a"] = ["<report>\nstatus: SUBMITTED\nsummary: A 完成\n</report>"];
+	compatibility.outputsByMember["coder-b"] = ["<report>\nstatus: SUBMITTED\nsummary: B 完成\n</report>"];
+	try {
+		// Leader 忙：两条完成都只入队，最后一次 flush 才能确定性地看到合并结果。
+		await runtime.execute({ action: "parallel", taskIds: ["task-a", "task-b"], background: true }, ctx);
+		await waitFor(
+			() => hasQueuedSignature(runtime, ":task-a:1:SUBMITTED:") && hasQueuedSignature(runtime, ":task-b:1:SUBMITTED:"),
+			"both completions queued",
+		);
+		assert.equal(ctx.messages.length, 0, "忙时不推送");
+		idle = true;
+		runtime.flushParentCompletions(ctx);
+		assert.equal(ctx.messages.length, 1, "同一次 flush 合并成一条 follow-up");
+		const details = ctx.messages[0]!.details as { completions?: Array<{ delta?: { changed?: { id?: string } } }> };
+		assert.equal(details.completions?.length, 2, "两条完成各占一项，不合并也不丢失");
+		// 并发落定的先后本身不确定：能锁的是“同一 flush 内条数不丢不并、正文顺序与 details 顺序一致”。
+		const detailOrder = details.completions?.map((entry) => entry.delta?.changed?.id) ?? [];
+		assert.deepEqual([...detailOrder].sort(), ["task-a", "task-b"], "两条完成各占一项");
+		const textOrder = detailOrder.map((id) => ctx.messages[0]!.content.indexOf(`execution/${id}`));
+		assert.ok(textOrder.every((index) => index >= 0), "两条 delta 都在正文里");
+		const sorted = [...textOrder].sort((left, right) => left - right);
+		assert.deepEqual(textOrder, sorted, "正文顺序与 details 顺序逐条一致");
+	} finally {
+		await runtime.shutdown(ctx);
+	}
+});

@@ -246,7 +246,7 @@ export const PROMPT_SECTION_TABLE: readonly PromptSection[] = [
  * UI 细节（面板、协作图、动画、浏览器关闭）不属于工具契约，不进提示词。
  */
 export const AGENT_TEAM_DESCRIPTION =
-	"Plan and run agent teams. Amendments need expectedRevision; with set-auto off, new plans and wider authorization need USER_GATE. The runtime never selects or dispatches work. Any member may own tasks; kind limits neither tools nor task assignment. Leader verify gives a submitted task its verdict; reviewerId is optional. Close after human acceptance. Members coordinate via team_chat (@id), never agent_team; notify Leader only for final results, decisions, or user input. Experts are read-only; consult blocks all but read-only tools. status is compact; wait returns full output.";
+	"Plan and run agent teams. Amendments need expectedRevision; set-auto off means USER_GATE for new plans and wider authorization. drive {on:true} = runtime dispatches runnable batches in dependency order, pauses on the first failure, reminds you once per batch awaiting your verdict; verify {taskIds} decides a batch. kind limits neither tools nor task assignment; reviewerId is optional. Members coordinate via team_chat (@id), never agent_team; experts are read-only and consult blocks all but read-only tools. status is compact, wait returns full output. Close after human acceptance.";
 
 /** 工具列表里的一行摘要，不与 description 重复同一句话。 */
 export const AGENT_TEAM_PROMPT_SNIPPET =
