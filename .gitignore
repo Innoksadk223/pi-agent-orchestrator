@@ -2,3 +2,8 @@ node_modules/
 .pi/
 .DS_Store
 *.tgz
+
+# 本地临时产物与调试截图，不进仓库
+.tmp/
+.backup/
+.playwright-cli/

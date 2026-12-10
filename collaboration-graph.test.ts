@@ -96,8 +96,8 @@ test("actions contain whitelisted phases/tool names, never task or thought bodie
 	/* 动作分两级：阶段留正文，工具名收进更小更淡的 span；两者拼回的字面量与原串一致。 */
 	assert.deepEqual(f.root.querySelectorAll(".cg-action")[1].children.map((child) => child.className), ["cg-action-tool"], "工具名单独放进 .cg-action-tool");
 	assert.equal(f.root.querySelectorAll(".cg-action-tool")[0].textContent, " · read", "span 只带分隔符与工具名");
-	assert.match(SOURCE, /\.cg-action-tool \{[^}]*font-size:11px/u, "工具名比动作小一级");
-	assert.match(SOURCE, /\.cg-action-tool \{[^}]*opacity:\.72/u, "工具名比动作淡一级");
+	assert.match(SOURCE, /\.cg-action-tool \{[^}]*font-size:12px/u, "工具名比动作（14px）小一级，收敛到 12px 台阶");
+	assert.match(SOURCE, /\.cg-action-tool \{[^}]*color:var\(--cg-faint\)/u, "工具名比动作淡一级");
 	assert.equal(f.root.querySelectorAll(".cg-badge")[1].textContent, "运行中");
 	f.graph.update([{ ...f.members[0], status: "IDLE" }]); assert.equal(f.root.querySelectorAll(".cg-action")[1].textContent, "当前无活动任务"); f.graph.destroy();
 });
@@ -383,58 +383,62 @@ const close = (actual: number, expected: number, label: string) => assert.ok(Mat
 
 test("fitScale clamps container width against the unscaled canvas width", () => {
 	const f = fixture(), fit = f.window.CollaborationGraph.fitScale;
-	assert.deepEqual([700, 900, 1200].map((width) => fit(width, 980)), [0.75, 0.918, 1], "700→0.75，画布 980 时 900→0.918，1200→1");
-	assert.equal(fit(700, 980), 0.75, "700/980 低于可读下限，停在下限");
+	assert.deepEqual([700, 900, 1200].map((width) => fit(width, 980)), [0.714, 0.918, 1], "700→0.714，画布 980 时 900→0.918，1200→1");
+	assert.equal(fit(700, 980), 0.714, "半屏宽度允许将双列图缩到可读下限以上");
 	assert.equal(fit(900, 980), fit(900, 980), "纯函数反复调用结果一致，无副作用");
 	assert.equal(fit(1200, 980), 1, "容器比画布宽时不再放大");
-	assert.equal(fit(600, 820), 0.75, "紧凑画布同样受 0.75 下限约束");
+	assert.equal(fit(600, 820), 0.731, "600/820 按实际比例适配，不强制放大到 0.75");
 	assert.equal(fit(0, 980), 1, "未挂载或宽度未知时不缩放");
 	assert.ok(980 * fit(900, 980) <= 900, "画布宽×k 不越过容器，不会撑出亚像素滚动条");
 	assert.equal(fit(820, 820), 1, "画布已经跟到容器宽时缩放保持 1");
 	f.graph.destroy();
 });
 
-test("canvasWidth follows the container inside hard clamps instead of a fixed 980/820", () => {
+test("canvasWidth follows the container inside the spec clamps", () => {
 	const f = fixture(), width = f.window.CollaborationGraph.canvasWidth;
-	assert.deepEqual([698, 640, 980, 1200].map((px) => width(px, false)), [698, 640, 980, 980], "非紧凑 clamp(容器内容宽, 640, 980)");
-	assert.deepEqual([400, 320, 480, 560, 820, 1600].map((px) => width(px, true)), [560, 560, 560, 560, 820, 820], "紧凑 clamp(容器内容宽, 560, 820)");
-	assert.equal(width(698.9, false), 698, "向下取整，缩放后的宽不会亚像素越过容器");
-	assert.equal(width(0, false), 980, "宽度未知（未挂载）时退回上限，保持原图");
-	assert.equal(width(Number.NaN, true), 820, "NaN 一样退回上限");
+	assert.deepEqual([698, 760, 900, 1200, 1440].map((px) => width(px, false)), [698, 760, 900, 1200, 1200], "非紧凑 clamp(容器内容宽, 696, 1200)：窄窗保留双列，缩放层适配图宽");
+	assert.deepEqual([300, 320, 366, 390, 640, 900].map((px) => width(px, true)), [320, 320, 366, 390, 640, 760], "紧凑 clamp(容器内容宽, 320, 760)");
+	assert.equal(width(900.9, false), 900, "向下取整，缩放后的宽不会亚像素越过容器");
+	assert.equal(width(0, false), 1200, "宽度未知（未挂载）时退回上限");
+	assert.equal(width(Number.NaN, true), 760, "NaN 一样退回上限");
 	f.graph.destroy();
 });
 
-test("graphMetrics never lets the member column leave the canvas at any width", () => {
+test("graphMetrics keeps the spec columns and centers the whole group at any width", () => {
 	const f = fixture(), metrics = f.window.CollaborationGraph.graphMetrics;
-	// 画布宽的下限就是两个卡片硬下限排得开的宽：560（紧凑）/ 640（常规），所以每一档都不许缩卡片。
-	for (const width of [560, 600, 639, 640, 660, 698, 780, 820, 900, 980]) {
-		const compact = width < 640, m = metrics(width, compact);
-		assert.ok(m.memberRight <= width - 12, `${width}/${compact ? "紧凑" : "常规"}：成员右缘 ${m.memberRight} 不越过画布 ${width}`);
-		assert.ok(m.leaderRight < m.memberX, `${width}：主卡右缘 ${m.leaderRight} 在成员列 ${m.memberX} 左侧，不碰撞`);
-		assert.ok(m.trunk > m.leaderRight && m.trunk < m.memberX, `${width}：主干 ${m.trunk} 落在两列之间`);
-		assert.ok(m.leaderW >= 196, `${width}：主卡不低于硬下限 196（${m.leaderW}）`);
-		assert.ok(m.memberW >= 168, `${width}：成员卡不低于硬下限 168（${m.memberW}）`);
+	// 主舞台：Leader 292、成员卡 268、两列之间 104 走廊；整组 664 在画布中水平居中。
+	for (const width of [760, 800, 900, 980, 1100, 1200]) {
+		const m = metrics(width, false);
+		assert.equal(m.leaderW, 292, `${width}：Leader 卡固定 292（主舞台）`);
+		assert.equal(m.memberW, 268, `${width}：成员卡固定 268`);
+		assert.ok(m.memberX - m.leaderRight >= 104, `${width}：走廊 ${m.memberX - m.leaderRight} ≥ 104`);
+		assert.ok(m.memberRight <= width, `${width}：成员右缘 ${m.memberRight} 不越过画布 ${width}`);
+		assert.equal(m.leaderX, width - m.memberRight, `${width}：左右留白相等，整组水平居中`);
+		assert.ok(m.trunk > m.leaderRight && m.trunk < m.memberX, `${width}：主干 ${m.trunk} 落在走廊里`);
 		assert.equal(m.width, width, "分配器不改画布宽");
 	}
-	const at560 = metrics(560, true);
-	assert.deepEqual([at560.leaderW, at560.memberW, at560.memberRight], [196, 197, 454], "最小紧凑画布上两张卡仍分别是 196 / 197");
-	assert.deepEqual([metrics(980, false), metrics(820, true)].map((m) => [m.leaderX, m.leaderW, m.memberX, m.memberW, m.trunk]), [[28, 236, 420, 320, 340], [28, 196, 320, 288, 240]], "两个参考宽度还原参考坐标（成员列 320/288）");
+	assert.deepEqual([metrics(980, false), metrics(760, false)].map((m) => [m.leaderX, m.leaderW, m.memberX, m.memberW, m.trunk]), [[158, 292, 554, 268, 502], [48, 292, 444, 268, 392]], "两个参考宽度还原参考坐标");
+	// 紧凑（≤450px 图表容器）：Leader 在上、成员在下的单列，两张卡都是 100% 宽。
+	assert.deepEqual([metrics(390, true).leaderX, metrics(390, true).leaderW, metrics(390, true).memberX, metrics(390, true).memberW, metrics(390, true).trunk], [42, 332, 42, 332, 195], "390：两卡同列同宽，左侧留 26 走廊给连线");
+	assert.equal(metrics(390, true).gutter, 29, "390：走廊中心落在便笺与卡片之间");
+	assert.deepEqual([metrics(366, true).leaderX, metrics(366, true).leaderW], [41, 310], "366：侧留白随画布宽缩放，另加 26 走廊");
+	assert.equal(metrics(320, true).memberW, 268, "320 下限仍是整列宽（左 13 留白 + 26 走廊，右 13 留白）");
 	f.graph.destroy();
 });
 
 test("the graph root scales to the fitted size; node boxes stay unscaled", () => {
 	const f = fixture();
-	f.resize(700);
+	f.resize(760);
 	const canvas = f.canvas();
-	assert.equal(canvas.style.transform, "scale(1)", "700 宽容器：画布跟着收到 700，不需要缩放");
+	assert.equal(canvas.style.transform, "scale(1)", "760 宽容器：画布跟着收到容器宽，不需要缩放");
 	assert.equal(canvas.style.transformOrigin, "0 0");
 	assert.equal(canvas.parentNode?.className, "cg-frame", "缩放层外面要套一层适配容器");
 	assert.ok(canvas.children.some((child) => child.className === "cg-lines"), "线条层与节点在同一个被缩放的元素里");
 	assert.equal(canvas.querySelectorAll(".cg-node").length, 4, "节点也在同一个被缩放的元素里");
-	const m = f.window.CollaborationGraph.graphMetrics(700, false), node = boxOf(f, 1);
-	assert.equal(node.left, m.memberX, "成员列左缘按画布宽等比分配（700 → 300）");
-	assert.equal(node.width, m.memberW, "成员卡宽按画布宽等比分配（700 → 229）");
-	assert.equal(node.left, 300); assert.equal(node.width, 229);
+	const m = f.window.CollaborationGraph.graphMetrics(760, false), node = boxOf(f, 1);
+	assert.equal(node.left, m.memberX, "成员列左缘按固定走廊落位（760 → 444）");
+	assert.equal(node.width, m.memberW, "成员卡宽固定 268");
+	assert.equal(node.left, 444); assert.equal(node.width, 268);
 	assert.equal(f.root.querySelectorAll(".cg-node")[1].style.transform ?? "", "", "节点自身不缩放");
 	f.graph.destroy();
 });
@@ -442,64 +446,97 @@ test("the graph root scales to the fitted size; node boxes stay unscaled", () =>
 test("adapter frame takes the scaled size so the scroll area matches the fitted graph", () => {
 	const f = fixture();
 	const height = parseFloat(f.canvas().style.height), width = parseFloat(f.canvas().style.width);
-	assert.equal(width, 980);
+	assert.equal(width, 1200);
 	assert.ok(height > 0);
-	f.resize(698);
-	assert.equal(canvasW(f), 698, "画布宽跟着容器走");
-	assert.equal(frameW(f), 698, "适配层宽度 = 画布宽 × 缩放比");
+	f.resize(1000);
+	assert.equal(canvasW(f), 1000, "画布宽跟着容器走");
+	assert.equal(frameW(f), 1000, "适配层宽度 = 画布宽 × 缩放比");
 	assert.ok(frameW(f) <= scroll(f).clientWidth, "适配层不越过滚动区内容宽");
 	assert.equal(parseFloat(f.frame().style.height), height, "缩放比 1 时高度不缩");
-	f.resize(240);
-	close(scaleOf(f), 0.75, "240 宽：画布被 560 下限顶住，缩到可读下限");
-	assert.equal(canvasW(f), 560, "紧凑画布下限 560");
-	close(frameW(f), 420, "560×0.75 = 420，比容器宽，于是允许横滚");
-	close(parseFloat(f.frame().style.height), height * 0.75, "适配层高度 = 图高 × 缩放比");
+	f.resize(200);
+	close(scaleOf(f), 0.625, "200 宽：紧凑画布 320 按实际比例缩到 62.5%");
+	assert.equal(canvasW(f), 320, "紧凑画布下限 320");
+	close(frameW(f), 200, "320×0.625 = 200，与滚动区同宽");
+	const compactHeight = parseFloat(f.canvas().style.height);
+	close(parseFloat(f.frame().style.height), compactHeight * 0.625, "适配层高度 = 图高 × 缩放比");
 	assert.match(SOURCE, /\.cg-frame \{[^}]*overflow:hidden/u, "适配层裁掉未缩放的布局溢出，滚动区不会按原尺寸留白");
 	f.graph.destroy();
 });
 
-test("half-screen container (698px) fits with scale 1 and no horizontal overflow", () => {
-	const f = fixture();
-	f.resize(698);
-	const node = boxOf(f, 1), card = boxOf(f, 0);
-	assert.equal(canvasW(f), 698, "画布宽 = 容器内容宽，不再是死值 980");
-	assert.equal(scaleOf(f), 1, "不需要缩小");
-	assert.equal(f.shell.dataset.scale, "1");
-	assert.ok(frameW(f) <= scroll(f).clientWidth, `内容宽 ${frameW(f)} ≤ clientWidth ${scroll(f).clientWidth}，没有横向滚动条`);
-	assert.ok(canvasW(f) * scaleOf(f) <= scroll(f).clientWidth, "画布×缩放不越过滚动区");
-	const m = f.window.CollaborationGraph.graphMetrics(698, false);
-	assert.equal(node.left, m.memberX); assert.equal(node.width, m.memberW);
-	assert.ok(node.left + node.width <= 698, "成员卡完整落在画布内");
-	assert.ok(card.left + card.width < node.left, "主卡与成员卡不重叠");
-	assert.equal(m.memberW, 228, "698 下成员卡宽 228，名字与角色标签排得开");
+/* 详情面板打开时画布被挤成窄列，可视高也成了硬约束：紧凑列先收卡间距、再收上下留白，
+ * 保住「Leader + 全部成员同屏」；容器高未知（窄屏内容撑高）时不动，仍是设计密度。 */
+test("compact column tightens card gaps only when the container height is a hard limit", () => {
+	const f = fixture(), cards = () => f.root.querySelectorAll(".cg-node");
+	const tops = () => [0, 1, 2, 3].map((i) => parseFloat(cards()[i].style.top));
+	f.resize(400);
+	assert.deepEqual([tops()[1] - tops()[0], tops()[2] - tops()[1]], [204 + 26, 124 + 20], "容器高未知：Leader 到成员 26、成员之间 20");
+	/* 紧凑模式底部有 58px 是给浮动图例留的，四张卡可用的净高 = 容器高 − 58。 */
+	(f.root as any).clientHeight = 720;
+	f.graph.update(f.members);
+	const tall = tops(), gaps = [tall[2] - tall[1] - 124, tall[3] - tall[2] - 124];
+	assert.equal(gaps[0], gaps[1], "同组卡片等距");
+	assert.ok(gaps[0] < 20, `720 硬高：间距从 20 收到 ${gaps[0]}，四张卡仍同屏`);
+	assert.equal(tall[1] - tall[0] - 204, 26, "Leader 到首个成员的 26 间距不变");
+	assert.ok(tall[3] + 124 <= 720 - 58, `末卡下沿 ${tall[3] + 124} 不进入图例带（≤ ${720 - 58}）`);
+	assert.equal(parseFloat(f.canvas().style.height), 720, "收紧间距后四卡 + 图例带正好装进 720，不出滚动条");
+	/* 更矮的容器继续走下一档：间距只减不增，仍不越界。 */
+	(f.root as any).clientHeight = 560;
+	f.graph.update(f.members);
+	const tight = tops(), tighter = tight[2] - tight[1] - 124;
+	assert.ok(tighter <= gaps[0], `560 硬高：间距 ${tighter} 不松于上一档 ${gaps[0]}`);
+	/* 收到最紧一档仍装不下时不再压缩卡片，画布高过容器、交给滚动区。 */
+	assert.ok(tight[3] + 124 <= parseFloat(f.canvas().style.height), "卡片永远落在画布内");
+	assert.ok(parseFloat(f.canvas().style.height) > 560, "装不下时画布比容器高，靠滚动看完");
+	(f.root as any).clientHeight = 0;
+	f.graph.update(f.members);
+	assert.deepEqual([tops()[2] - tops()[1], tops()[3] - tops()[2]], [124 + 20, 124 + 20], "高度未知时回到设计密度");
 	f.graph.destroy();
 });
 
-test("wide container keeps the pre-change 980 layout; mid and compact widths reflow", () => {
+test("half-window container (698px) keeps the desktop two-column layout without horizontal overflow", () => {
 	const f = fixture();
-	assert.equal(canvasW(f), 980, "1200 宽容器：画布仍是 980");
+	f.resize(698);
+	const leader = boxOf(f, 0), member = boxOf(f, 1);
+	assert.equal(canvasW(f), 698, "画布宽跟随半窗容器");
+	assert.equal(scaleOf(f), 1, "698 宽可原尺寸容纳 664px 双列图");
+	assert.ok(frameW(f) <= scroll(f).clientWidth, `内容宽 ${frameW(f)} ≤ clientWidth ${scroll(f).clientWidth}，没有横向滚动条`);
+	assert.ok(member.left > leader.left + leader.width, "Leader 在左，成员列在右");
+	assert.equal(leader.width, 292);
+	assert.equal(member.width, 268);
+	f.graph.destroy();
+});
+
+test("512px browser window keeps the Leader-left card layout at reduced size without switching to mobile shell", () => {
+	const f = fixture();
+	f.resize(462);
+	const leader = boxOf(f, 0), member = boxOf(f, 1);
+	assert.equal(canvasW(f), 664, "双列卡片组最小自然宽度 = 292 + 104 + 268");
+	assert.equal(scaleOf(f), 0.695, "462/664 向下取三位缩放双列卡片组");
+	assert.ok(member.left > leader.left + leader.width, "窄桌面仍保持 Leader 左、成员卡右");
+	assert.ok(frameW(f) <= scroll(f).clientWidth, `适配层 ${frameW(f)} ≤ 容器 ${scroll(f).clientWidth}，无横向溢出`);
+	assert.ok(member.left + member.width <= canvasW(f), "成员卡留在画布范围内");
+	assert.match(SOURCE, /COMPACT_BREAK = 420/u, "只有真正手机窄度切纵向单列");
+	f.graph.destroy();
+});
+
+test("wide container centers the spec group; narrower containers re-centre and compact stacks", () => {
+	const f = fixture();
+	assert.equal(canvasW(f), 1200, "1200 宽容器：画布跟到 1200");
 	assert.equal(scaleOf(f), 1);
-	assert.deepEqual([boxOf(f, 0).left, boxOf(f, 0).width, boxOf(f, 1).left, boxOf(f, 1).width], [28, 236, 420, 320], "主卡列不变，成员列加宽到 320");
+	assert.deepEqual([boxOf(f, 0).left, boxOf(f, 0).width, boxOf(f, 1).left, boxOf(f, 1).width], [268, 292, 664, 268], "268 / 292 / 664 / 268，整组居中");
 	f.resize(900);
-	assert.equal(canvasW(f), 900, "900 ≥ 640：画布跟着容器收窄到 900");
+	assert.equal(canvasW(f), 900, "900 ≥ 760：画布跟着容器收窄到 900");
 	assert.equal(scaleOf(f), 1, "仍不需要缩放");
-	assert.equal(boxOf(f, 1).left + boxOf(f, 1).width, 680, "成员列按比例前移");
-	f.resize(480);
-	assert.equal(canvasW(f), 560, "480 < 640：紧凑画布被 560 下限顶住");
-	close(scaleOf(f), 0.857, "480/560 = 0.857，靠缩放铺满");
-	assert.ok(frameW(f) <= 480, "缩放后不越过容器");
-	assert.ok(boxOf(f, 1).left + boxOf(f, 1).width <= 560 - 12, "紧凑布局不溢出画布");
-	assert.ok(boxOf(f, 0).left + boxOf(f, 0).width < boxOf(f, 1).left, "紧凑布局主卡与成员卡不碰撞");
-	assert.equal(boxOf(f, 0).width, 196, "主卡硬下限 196");
-	assert.ok(boxOf(f, 1).width >= 168, "成员卡硬下限 168");
-	f.resize(300);
-	assert.equal(canvasW(f), 560, "300 也停在紧凑画布下限 560");
-	close(scaleOf(f), 0.75, "300/560 低于可读下限，停在 0.75");
-	assert.equal(f.shell.dataset.scale, "0.75");
-	assert.ok(frameW(f) > 300, "0.75 仍放不下才允许横滚");
+	assert.deepEqual([boxOf(f, 0).left, boxOf(f, 1).left + boxOf(f, 1).width], [118, 782], "整组仍水平居中（左右各 118）");
+	f.resize(400);
+	assert.equal(canvasW(f), 400, "400px 手机容器进入单列布局，画布跟随容器宽");
+	assert.equal(scaleOf(f), 1, "紧凑布局按整列宽显示");
+	assert.equal(boxOf(f, 0).width, 342, "紧凑卡宽扣除两侧留白与 26px 连线走廊");
+	assert.equal(boxOf(f, 0).left, boxOf(f, 1).left, "两张卡同一列");
+	assert.ok(parseFloat(f.root.querySelectorAll(".cg-node")[0].style.top) < parseFloat(f.root.querySelectorAll(".cg-node")[1].style.top), "Leader 在成员之上");
 	f.resize(200);
-	close(scaleOf(f), 0.75, "再窄也停在下限而不是继续缩");
-	close(frameW(f), 420, "缩放后的内容宽固定为 420，超出的部分横滚");
+	close(scaleOf(f), 0.625, "再窄按实际比例缩放");
+	close(frameW(f), 200, "缩放后与极窄容器同宽");
 	f.graph.destroy();
 });
 
@@ -518,17 +555,17 @@ test("multiple teams at half width keep headings and cards inside the canvas", (
 
 test("container resize re-allocates the columns; same width keeps hitting the layout cache", () => {
 	const f = fixture(), node = f.root.querySelectorAll(".cg-node")[1];
-	assert.equal(boxOf(f, 1).left, 420, "1200 宽起点");
-	f.resize(700);
+	assert.equal(boxOf(f, 1).left, 664, "1200 宽起点");
+	f.resize(1000);
 	assert.equal(f.root.querySelectorAll(".cg-node")[1], node, "成员没变就不重建节点");
-	assert.equal(boxOf(f, 1).left, 300, "列宽按新画布重新分配");
+	assert.equal(boxOf(f, 1).left, 564, "整组按新画布重新居中");
 	const ribbon = f.root.querySelectorAll(".cg-ribbon")[0], writes = ribbon.writes, path = ribbon.getAttribute("d");
 	for (let i = 0; i < 10; i++) f.graph.update(f.members);
 	assert.equal(ribbon.writes, writes, "同一容器宽下继续命中 layoutKey，不重画线条");
 	assert.equal(ribbon.getAttribute("d"), path);
 	f.resize(1200);
-	assert.equal(canvasW(f), 980, "回到 1200 宽：恢复 980 画布");
-	assert.equal(boxOf(f, 1).left, 420, "列宽复位");
+	assert.equal(canvasW(f), 1200, "回到 1200 宽：恢复 1200 画布");
+	assert.equal(boxOf(f, 1).left, 664, "列位复位");
 	assert.equal(f.root.querySelectorAll(".cg-node")[1], node, "往返缩放都不重建成员卡");
 	f.graph.destroy();
 });
@@ -537,56 +574,51 @@ test("edge labels stay inside the compact canvas instead of being clipped", () =
 	const f = fixture(), key = (id: string) => `t\u0000${id}`;
 	f.graph.communication(f.message({ from: key("a"), to: key("b"), kind: "question", status: "DELIVERED" }), false);
 	f.graph.communication(f.message({ from: "@leader", to: key("a"), kind: "dispatch", status: "QUEUED" }), false);
-	f.resize(480);
+	f.resize(400);
 	const width = parseFloat(f.canvas().style.width);
-	assert.equal(width, 560, "紧凑画布被 560 下限顶住");
+	assert.equal(width, 400, "400px 紧凑画布跟容器走");
 	const labels = f.root.querySelectorAll(".cg-edge-label");
 	assert.equal(labels.length, 2);
 	for (const label of labels) {
 		const left = parseFloat(label.style.left), top = parseFloat(label.style.top);
 		assert.ok(left >= 4, `标签左缘留在画布内：${left}`);
 		assert.ok(left + 96 <= width - 4, `标签右缘不越过画布：${left + 96} ≤ ${width - 4}`);
-		assert.ok(top >= 4 && top <= 440);
+		assert.ok(top >= 4 && top <= parseFloat(f.canvas().style.height) - 4, `标签纵向留在画布内：${top}`);
 	}
 	assert.ok(labels.some((label: Element) => parseFloat(label.style.left) === width - 96 - 4), "同伴标签本来会越过右缘，被夹到画布内边距上");
 	f.graph.destroy();
 });
 
-/* 紧凑下限：画布 560 上两张卡是硬约束（196/168），低于 560 只能靠缩放，0.75 还放不下才横滚；
- * 同时紧凑主卡的标签不许逐字拆行、文本行不许被压扁。 */
-test("compact floor holds 196/168 hard, scales below 560, and the leader text never collapses", () => {
-	const f = fixture(), LEADER_H = 146;
+/* 紧凑布局：Leader 在上、成员在下的单列，两张卡都是 100% 宽；文本行不许被压扁。 */
+test("compact layout stacks Leader above members at 100% width without collapsing text lines", () => {
+	const f = fixture();
 	// 假 DOM 没有排版引擎，量的是「防塌陷」规则本身：行不缩、计数整组换行、数字+标签不拆字。
 	assert.match(SOURCE, /\.cg-heading,\.cg-role,\.cg-model,\.cg-stats,\.cg-action \{ flex-shrink:0; \}/u, "文本行禁止被 flex 压成几像素");
 	assert.match(SOURCE, /\.cg-stats \{[^}]*flex-wrap:wrap/u, "计数在「数字+标签」之间换行");
 	assert.match(SOURCE, /\.cg-stat \{[^}]*white-space:nowrap/u, "单个计数不逐字拆行");
-	assert.match(SOURCE, /\.cg-node\[data-leader="true"\] \.cg-heading \{ flex-wrap:wrap; \}/u, "主卡名字先占满一行，徽标让到下一行");
-	for (const container of [320, 360, 400, 440]) {
+	for (const container of [320, 360, 400]) {
 		f.resize(container);
 		const canvas = canvasW(f), leader = f.root.querySelectorAll(".cg-node")[0], member = f.root.querySelectorAll(".cg-node")[1];
-		assert.equal(canvas, 560, `${container}：紧凑画布被 560 下限顶住`);
-		assert.equal(parseFloat(leader.style.width), 196, `${container}：主卡硬下限 196`);
-		assert.ok(parseFloat(member.style.width) >= 168, `${container}：成员卡硬下限 168（${member.style.width}）`);
-		assert.ok(parseFloat(member.style.left) + parseFloat(member.style.width) <= canvas - 12, `${container}：成员列不越过画布`);
-		assert.ok(parseFloat(leader.style.left) + parseFloat(leader.style.width) < parseFloat(member.style.left), `${container}：主卡与成员卡不碰撞`);
-		const expected = Math.min(1, Math.max(0.75, Math.floor((container / 560) * 1000) / 1000));
-		close(scaleOf(f), expected, `${container}：scale = clamp(容器/560, 0.75, 1)`);
-		close(frameW(f), 560 * expected, `${container}：适配层 = 560×scale`);
-		if (560 * expected > container) assert.ok(frameW(f) > container, `${container}：0.75 仍放不下，于是放行横滚`);
-		else assert.ok(frameW(f) <= container, `${container}：缩放后铺得下，不横滚`);
-		assert.equal(parseFloat(leader.style.height), LEADER_H, `${container}：196 宽下主卡内容仍是一行排得下的 146`);
+		const m = f.window.CollaborationGraph.graphMetrics(container, true);
+		assert.equal(canvas, container, `${container}：紧凑画布跟容器走`);
+		assert.equal(parseFloat(leader.style.width), m.leaderW, `${container}：Leader 卡 100% 宽`);
+		assert.equal(parseFloat(member.style.width), m.memberW, `${container}：成员卡 100% 宽`);
+		assert.equal(parseFloat(leader.style.left), m.leaderX, `${container}：两卡同一列`);
+		assert.equal(parseFloat(member.style.left), m.leaderX, `${container}：两卡同一列`);
+		assert.ok(parseFloat(member.style.left) + parseFloat(member.style.width) <= canvas, `${container}：成员卡不越过画布`);
+		assert.ok(parseFloat(leader.style.top) + parseFloat(leader.style.height) <= parseFloat(member.style.top), `${container}：Leader 在上、成员在下`);
+		close(scaleOf(f), 1, `${container}：卡宽 100%，不需要缩放`);
+		assert.equal(parseFloat(leader.style.height), 204, `${container}：主卡基线高 204`);
 	}
 	const leaderAfter = f.root.querySelectorAll(".cg-node")[0];
-	leaderAfter.scrollHeight = 182;
+	leaderAfter.scrollHeight = 250;
 	f.graph.update(f.members);
-	assert.equal(parseFloat(f.root.querySelectorAll(".cg-node")[0].style.height), 184, "内容真的超过 146 时按内容加高，而不是压扁文字");
+	assert.equal(parseFloat(f.root.querySelectorAll(".cg-node")[0].style.height), 252, "内容真的超过基线时按内容加高，而不是压扁文字");
 	leaderAfter.scrollHeight = 0;
 	f.resize(696);
-	assert.equal(canvasW(f), 696, "真实页里 698 容器去掉 1px 边框后就是 696");
-	assert.equal(scaleOf(f), 1);
-	assert.deepEqual([boxOf(f, 0).width, parseFloat(f.root.querySelectorAll(".cg-node")[0].style.height), boxOf(f, 1).width], [196, 146, 227], "696：主卡 196×146、成员 227");
+	assert.deepEqual([canvasW(f), scaleOf(f), boxOf(f, 0).width, parseFloat(f.root.querySelectorAll(".cg-node")[0].style.height), boxOf(f, 1).width], [696, 1, 292, 204, 268], "696px 半屏宽度保留 Leader 左、成员右的双列布局");
 	f.resize(1200);
-	assert.deepEqual([canvasW(f), boxOf(f, 0).width, parseFloat(f.root.querySelectorAll(".cg-node")[0].style.height), boxOf(f, 1).width], [980, 236, 146, 320], "1200：980 / 236×146 / 320");
+	assert.deepEqual([canvasW(f), boxOf(f, 0).width, parseFloat(f.root.querySelectorAll(".cg-node")[0].style.height), boxOf(f, 1).width], [1200, 292, 204, 268], "1200：1200 / 292×204 / 268");
 	assert.equal(scaleOf(f), 1, "1200 不缩放");
 	f.graph.destroy();
 });
@@ -651,14 +683,20 @@ test("member and leader cards render model name and thinking level, stay hidden 
 	f.graph.destroy();
 });
 
-test("member card keeps fixed height in regular and compact widths without clipping model row", () => {
+test("member card keeps the spec width and baseline height in regular and compact layouts", () => {
 	const f = fixture();
 	f.graph.update([{ ...f.members[0], model: "anthropic/claude-sonnet-4-5", thinking: "high" }, f.members[1], f.members[2]]);
-	for (const width of [1200, 698, 480, 320]) {
+	for (const width of [1200, 1000, 760]) {
 		f.resize(width);
 		const memberCard = f.root.querySelectorAll(".cg-node")[1];
-		assert.equal(parseFloat(memberCard.style.height), 104, `width ${width} keeps CARD_H=104 when nothing wraps`);
-		assert.ok(parseFloat(memberCard.style.width) >= 168, `width ${width} keeps memberW >= 168`);
+		assert.equal(parseFloat(memberCard.style.height), 124, `width ${width} keeps CARD_H=124 when nothing wraps`);
+		assert.equal(parseFloat(memberCard.style.width), 268, `width ${width} keeps the fixed 268 member column`);
+	}
+	for (const width of [400, 390]) {
+		f.resize(width);
+		const memberCard = f.root.querySelectorAll(".cg-node")[1];
+		assert.equal(parseFloat(memberCard.style.height), 124, `width ${width} keeps CARD_H=124 when nothing wraps`);
+		assert.equal(parseFloat(memberCard.style.width), f.window.CollaborationGraph.graphMetrics(width, true).memberW, `width ${width}：紧凑卡宽 100%`);
 	}
 	f.graph.destroy();
 });
@@ -685,33 +723,165 @@ test("long model names stay on one line with an ellipsis and the full id in the 
 	update();
 	assert.deepEqual(cards().map((card) => card.querySelectorAll(".cg-model-name")[0].textContent), names, "卡面写的是去掉 provider 的短名");
 	assert.deepEqual(cards().map((card) => card.querySelectorAll(".cg-model")[0].title), names.map((name, index) => `google/${name} · ${index === 1 ? "xhigh" : "high"}`), "完整 model id 与思考档留在 title 上，hover 可见");
-	assert.deepEqual(heights(), [104, 104, 104], "长模型名不再撑高卡片");
-	assert.deepEqual(tops(), [58, 192, 326], "行距保持 CARD_H + 间距");
+	assert.deepEqual(heights(), [124, 124, 124], "长模型名不再撑高卡片");
+	assert.deepEqual(tops(), [24, 184, 344], "较小倾角的背卡留距后，卡片列仍按等间距垂直居中");
 
 	/* 卡片仍按真实内容长高：假 DOM 用 scrollHeight 给出量到的内容高。 */
 	(cards()[0] as any).scrollHeight = 156;
 	update();
-	assert.deepEqual(heights(), [158, 104, 104], "只有内容超出的那张卡长高");
-	assert.deepEqual(tops(), [58, 246, 380], "后面的卡片从上一张下沿 + 原有间距继续排");
+	assert.deepEqual(heights(), [158, 124, 124], "只有内容超出的那张卡长高");
+	assert.deepEqual(tops(), [24, 218, 378], "后续卡片避开长内容，并为倾斜背卡留边");
 	assert.ok(tops()[1] >= tops()[0] + heights()[0] && tops()[2] >= tops()[1] + heights()[1], "相邻卡片不碰撞");
 	const ports = f.root.querySelectorAll(".cg-port").filter((part) => part.dataset.key === f.members[1].key);
-	assert.equal(Number(ports[1].getAttribute("cy")), 246 + 52, "连线锚点跟着卡片实际高度走到行中");
+	assert.equal(Number(ports[1].getAttribute("cy")), 218 + 62, "连线锚点跟着卡片实际高度走到行中");
 
 	const leader = f.root.querySelectorAll(".cg-node")[0];
 	f.graph.setLeaderState({ status: "RUNNING", tools: [], model: "google/gemini-4-carbon【神秘】", thinking: "max" });
 	assert.equal(leader.querySelectorAll(".cg-model-name")[0].textContent, "gemini-4-carbon【神秘】", "主卡同样显示长模型名");
 	assert.equal(leader.querySelectorAll(".cg-model")[0].title, "google/gemini-4-carbon【神秘】 · max", "主卡 title 带完整 model id");
 	const leaderChildren = leader.children.map((child) => child.className);
-	assert.deepEqual(leaderChildren, ["cg-heading", "cg-role", "cg-action", "cg-stats", "cg-model"], "主卡按 标题→定位→动作（主行）→计数→底部模型页脚 顺序排列");
+	assert.deepEqual(leaderChildren, ["cg-heading", "cg-role", "cg-stage", "cg-stats", "cg-model"], "主卡按 标题→定位→阶段（主行）→计数→底部模型页脚 顺序排列");
 	const memberChildren = cards()[0].children.map((child) => child.className);
-	assert.deepEqual(memberChildren, ["cg-heading", "cg-rail", "cg-action", "cg-model"], "成员卡按 标题（名字+角色标签+状态）→侧轨→动作→底部模型页脚 顺序排列");
+	assert.deepEqual(memberChildren, ["cg-heading", "cg-stage", "cg-model"], "成员卡按 头像+名字+职责+状态 → 当前阶段 → 模型行 三行排列（左侧竖条已删除）");
 	const memberHeading = cards()[0].querySelectorAll(".cg-heading")[0];
-	assert.deepEqual(memberHeading.children.map((child) => child.className), ["cg-name", "cg-role-tag", "cg-badge"], "角色标签搬进标题行，排在名字之后、状态徽标之前");
+	assert.deepEqual(memberHeading.children.map((child) => child.className), ["cg-avatar", "cg-name", "cg-role-tag", "cg-badge"], "标题行：头像 → 名字 → 职责（无描边）→ 圆点+状态");
 
 	/* 换回短模型名后回落，不在卡间留下高出来的空白。 */
 	(cards()[0] as any).scrollHeight = 0;
 	f.graph.update(f.members);
-	assert.deepEqual(heights(), [104, 104, 104], "内容变矮后回到 CARD_H");
-	assert.deepEqual(tops(), [58, 192, 326], "整列重新按 CARD_H + 间距排布");
+	assert.deepEqual(heights(), [124, 124, 124], "内容变矮后回到 CARD_H");
+	assert.deepEqual(tops(), [24, 184, 344], "卡片高度恢复后维持倾角对应的等间距");
+	f.graph.destroy();
+});
+
+/* 主舞台分档：已完成／空闲收成 54px 矮卡，排在活跃成员之后，两组之间有分层标签；
+ * 读屏只念矮卡上看得见的名字与状态。 */
+test("settled and idle members collapse into rest cards behind live members with a tier label", () => {
+	const f = fixture();
+	f.graph.update([{ ...f.members[0], status: "SETTLED" }, f.members[1], { ...f.members[2], status: "IDLE" }]);
+	const cards = f.root.querySelectorAll(".cg-node").slice(1);
+	const byKey = (id: string) => cards.find((card: any) => card.dataset.key === `t\u0000${id}`);
+	assert.deepEqual(["a", "b", "c"].map((id) => byKey(id).dataset.tier), ["rest", "live", "rest"]);
+	assert.deepEqual(["a", "c"].map((id) => parseFloat(byKey(id).style.height)), [54, 54], "退场卡固定 54px");
+	assert.ok(parseFloat(byKey("b").style.top) < parseFloat(byKey("a").style.top), "活跃成员排在退场成员之前");
+	const tier = f.root.querySelectorAll(".cg-tier");
+	assert.equal(tier.length, 1, "两组之间只有一条分层标签");
+	assert.match(tier[0].textContent, /2/u, "标签带退场人数");
+	assert.ok(parseFloat(tier[0].style.top) > parseFloat(byKey("b").style.top), "标签在活跃组之下");
+	assert.doesNotMatch(byKey("a").getAttribute("aria-label"), /思考中|模型/u, "矮卡读屏不念隐藏的动作");
+	/* 全部退场时没有活跃组，标签不该孤零零挂在顶上。 */
+	f.graph.update(f.members.map((m: any) => ({ ...m, status: "SETTLED" })));
+	assert.equal(f.root.querySelectorAll(".cg-tier").length, 0, "全部退场时不出分层标签");
+	f.graph.destroy();
+});
+
+/* 宽屏四活跃成员自适应密度：桌面 1440×900（root 高 662）与 1280×800（root 高 562）都能一屏看全四张活跃成员卡，
+ * 不溢出、不出纵向滚动条。 */
+test("wide layout fits four active members in a single desktop screen without vertical overflow", () => {
+	const f = fixture();
+	const four = ["a", "b", "c", "d"].map((id) => ({ key: `t\u0000${id}`, team: "t", id, role: "成员", status: "RUNNING" }));
+	for (const viewportH of [662, 562]) {
+		(f.root as any).clientHeight = viewportH;
+		f.graph.update(four);
+		const cards = f.root.querySelectorAll(".cg-node").slice(1);
+		assert.equal(cards.length, 4);
+		const last = cards[3];
+		const lastBottom = parseFloat(last.style.top) + parseFloat(last.style.height);
+		assert.ok(lastBottom <= viewportH, `${viewportH} 高画布：末卡下沿 ${lastBottom} ≤ ${viewportH}`);
+		assert.equal(parseFloat(f.canvas().style.height), viewportH, `${viewportH} 高画布：画布高等于视口高，不出纵向滚动条`);
+		for (let i = 1; i < cards.length; i++) {
+			const prevBottom = parseFloat(cards[i - 1].style.top) + parseFloat(cards[i - 1].style.height);
+			assert.ok(parseFloat(cards[i].style.top) >= prevBottom + 12, `${viewportH} 高画布：相邻卡保持 ≥12px 间距`);
+		}
+	}
+	/* 多团队标题在矮屏收紧到最后一档，四位成员仍可见且不溢出画布。 */
+	(f.root as any).clientHeight = 562;
+	f.graph.update([
+		{ key: "t1\u0000a", team: "t1", id: "a", role: "成员", status: "RUNNING" },
+		{ key: "t1\u0000b", team: "t1", id: "b", role: "成员", status: "RUNNING" },
+		{ key: "t2\u0000c", team: "t2", id: "c", role: "成员", status: "RUNNING" },
+		{ key: "t2\u0000d", team: "t2", id: "d", role: "成员", status: "RUNNING" },
+	]);
+	const multi = f.root.querySelectorAll(".cg-node").slice(1);
+	assert.equal(multi.length, 4);
+	assert.ok(parseFloat(multi[3].style.top) + parseFloat(multi[3].style.height) <= 562, "两团队各 2 人时末卡不越过矮屏画布");
+	assert.equal(parseFloat(f.canvas().style.height), 562, "两团队各 2 人：1280×800 容器不出纵向滚动条");
+	f.graph.destroy();
+});
+
+/* 审计回归验证：
+ * 1) 紧凑模式下 Leader 折行增高时，成员列从真实 leaderH 之后排布，不与 Leader 重叠；
+ * 2) 多团队混有活跃与退场成员时，Leader 右缘锚点与视觉顺序同向单调，主从连线不交叉。 */
+test("compact leader growth pushes member column down and multi-team anchors preserve visual order", () => {
+	const f = fixture();
+	f.resize(400);
+	const leader = f.root.querySelectorAll(".cg-node")[0];
+	leader.scrollHeight = 250;
+	f.graph.update(f.members);
+	const leaderBottom = parseFloat(leader.style.top) + parseFloat(leader.style.height);
+	const firstMemberTop = parseFloat(f.root.querySelectorAll(".cg-node")[1].style.top);
+	assert.ok(firstMemberTop >= leaderBottom + 20, `Leader 增高后下沿 ${leaderBottom} 不盖住首位成员 ${firstMemberTop}`);
+	leader.scrollHeight = 0;
+
+	/* 多团队混有活跃/退场成员：t1 有活跃 a + 退场 b，t2 有活跃 c + 退场 d。
+	 * 卡片从上到下是 t1:a → t1:b → t2:c → t2:d，Leader 右缘锚点必须严格递增，不能打叉。 */
+	f.resize(1200);
+	f.graph.update([
+		{ key: "t1\u0000a", team: "t1", id: "a", role: "规划", status: "RUNNING" },
+		{ key: "t1\u0000b", team: "t1", id: "b", role: "复核", status: "SETTLED" },
+		{ key: "t2\u0000c", team: "t2", id: "c", role: "实现", status: "RUNNING" },
+		{ key: "t2\u0000d", team: "t2", id: "d", role: "记录", status: "IDLE" },
+	]);
+	const memberCards = f.root.querySelectorAll(".cg-node").slice(1)
+		.sort((x: any, y: any) => parseFloat(x.style.top) - parseFloat(y.style.top));
+	const startYs = memberCards.map((card: any) => {
+		const port = f.root.querySelectorAll(".cg-port").find((p: any) => p.dataset.key === card.dataset.key);
+		return Number(port.getAttribute("cy"));
+	});
+	for (let i = 1; i < startYs.length; i++) {
+		assert.ok(startYs[i] > startYs[i - 1], `第 ${i} 条主从线起点 ${startYs[i]} > 上一条 ${startYs[i - 1]}，不打叉`);
+	}
+	f.graph.destroy();
+});
+
+/* 紧凑单列：连线不许穿过中间的卡片——相邻两卡在空档里直连，跨卡时绕左侧走廊。 */
+test("compact routes never cross an intermediate card: adjacent cards link straight, farther ones use the left gutter", () => {
+	const f = fixture();
+	f.resize(390);
+	const m = f.window.CollaborationGraph.graphMetrics(390, true);
+	assert.ok(m.gutter < m.memberX, `走廊中心 ${m.gutter} 在卡片左缘 ${m.memberX} 之外`);
+	const ribbons = f.root.querySelectorAll(".cg-ribbon");
+	const dOf = (id: string) => ribbons.find((r: any) => r.dataset.key === `t\u0000${id}`).getAttribute("d");
+	const xs = (d: string) => [...d.matchAll(/[MLQ]\s*(-?[\d.]+)\s+(-?[\d.]+)/gu)].map((hit) => Number(hit[1]));
+	assert.ok(Math.min(...xs(dOf("a"))) >= m.memberX, "紧挨 Leader 的成员：线留在卡片列内，直上直下");
+	for (const id of ["b", "c"]) assert.ok(Math.min(...xs(dOf(id))) < m.memberX, `${id} 跨过中间卡片，必须拐进走廊`);
+	const cards = f.root.querySelectorAll(".cg-node");
+	const leaderBottom = parseFloat(cards[0].style.top) + parseFloat(cards[0].style.height);
+	for (const id of ["b", "c"]) {
+		/* 走廊段（x < memberX）上的所有点都不落在任何卡片的水平范围内。 */
+		const corridor = xs(dOf(id)).filter((x) => x < m.memberX);
+		assert.ok(corridor.length >= 2 && corridor.every((x) => x <= m.memberX - 4), `${id} 的走廊段离卡片左缘至少 4px`);
+	}
+	assert.ok(leaderBottom > 0);
+	f.graph.destroy();
+});
+
+/* 紧凑单列：派发／提问这类通信线必须与归属底轨走同一条折线，不能退回穿卡的竖直直线。 */
+test("compact communication edges follow the same gutter route as the ownership ribbon", () => {
+	const f = fixture(), key = (id: string) => `t\u0000${id}`;
+	f.graph.communication(f.message({ from: "@leader", to: key("c"), kind: "dispatch", status: "DELIVERED" }), false);
+	f.resize(390);
+	const m = f.window.CollaborationGraph.graphMetrics(390, true);
+	const xs = (d: string) => [...d.matchAll(/[MLQ]\s*(-?[\d.]+)\s+(-?[\d.]+)/gu)].map((hit) => Number(hit[1]));
+	const ribbon = f.root.querySelectorAll(".cg-ribbon").find((r: any) => r.dataset.key === key("c")).getAttribute("d");
+	const edge = f.root.querySelectorAll(".cg-edge")[0].getAttribute("d");
+	assert.equal(edge, ribbon, "单向通信线与底轨同轴，d 完全一致");
+	assert.ok(Math.min(...xs(edge)) < m.memberX, "跨卡的通信线同样拐进左侧走廊");
+	/* 往返两条边：横向各错 5px，仍都在走廊里。 */
+	f.graph.communication(f.message({ from: key("c"), to: "@leader", kind: "report", status: "DELIVERED" }), false);
+	const edges = f.root.querySelectorAll(".cg-edge").map((e: any) => e.getAttribute("d"));
+	assert.equal(edges.length, 2);
+	assert.notEqual(edges[0], edges[1], "往返分轨");
+	for (const d of edges) assert.ok(Math.min(...xs(d)) < m.memberX, "两条都走走廊");
 	f.graph.destroy();
 });

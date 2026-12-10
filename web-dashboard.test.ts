@@ -651,7 +651,7 @@ test("Workbench HTML is self-contained, observer-plus-model-thinking-switcher, s
 	// 只显示服务端下发的阶段/工具名；原始参数、部分结果与结果体一律不进入页面。
 	assert.doesNotMatch(html, /tool_execution_start|tool_execution_end|tool_execution_update|partialResult|toolCallId/u);
 	assert.doesNotMatch(html, /工具参数|原始参数/u);
-	assert.equal((html.match(/__CSP_NONCE__/gu) ?? []).length, 3);
+	assert.equal((html.match(/__CSP_NONCE__/gu) ?? []).length, 4);
 	assert.doesNotMatch(html, /(?:src|href)=["']https?:/iu);
 	// Control surface: two labelled selects + one apply button, plus stop/continue for the member run.
 	assert.match(html, /<label class="sr-only" for="model-select">/u);
@@ -664,24 +664,31 @@ test("Workbench HTML is self-contained, observer-plus-model-thinking-switcher, s
 	assert.match(html, /<p id="control-feedback" class="model-feedback"[^>]*role="status"/u);
 	assert.doesNotMatch(html, /id="activity-latest"/u);
 	assert.equal((html.match(/<select\b/gu) ?? []).length, 2);
-	// 三个视图 tab（协作图 / 工作面板 / 群聊）+ 关闭 / 停止 / 继续 / 应用 = 9 个按钮。
-	assert.equal((html.match(/<button\b/gu) ?? []).length, 9);
-	assert.doesNotMatch(html, /<(?:form|input|textarea|iframe)\b|contenteditable/iu);
+	// 三个视图 tab（协作图 / 工作面板 / 群聊）+ 两处说明 info + 跳到最新 + 关闭 / 停止 / 继续 / 应用 + 输出/设置页签 = 12 个按钮。
+	assert.equal((html.match(/<button\b/gu) ?? []).length, 12);
+	assert.equal((html.match(/<input id="theme-input"[^>]*type="checkbox"[^>]*role="switch"/gu) ?? []).length, 1, "昼夜切换是一个原生开关（checkbox + role=switch）");
+	assert.doesNotMatch(html, /class="theme-radio"/u, "三段单选已整体移除");
+	assert.match(html, /From Uiverse\.io by alexruix/u, "Uiverse 出处与授权注释随组件保留");
+	assert.match(html, /prefers-color-scheme: dark/u, "没有存储时仍能跟随系统");
+	assert.doesNotMatch(html, /<(?:form|textarea|iframe)\b|contenteditable/iu);
 	assert.doesNotMatch(html, /innerHTML|insertAdjacentHTML|document\.write/iu);
 	assert.match(html, /textContent/gu);
 	// 模型草稿必须在流式重绘之外保存，否则事件会把未提交的选择冲掉。
 	assert.match(html, /let modelDraft = null;/u);
 	assert.match(html, /modelDraft\.key === member\.key/u);
 	assert.match(html, /prefers-reduced-motion/u);
-	assert.match(html, /\.status-badge\s*\{[^}]*border-radius:\s*999px/u);
+	// 状态表达收敛为「8px 圆点 + 文字」，不再有描边胶囊。
+	assert.match(html, /\.status-badge\s*\{[^}]*border:\s*0;/u);
+	assert.match(html, /\.status-badge::before \{[^}]*width:\s*8px/u);
 	assert.match(html, /summaryTimer = setInterval/u);
 	assert.match(html, /clearInterval\(summaryTimer\)/u);
 	assert.match(html, /:focus-visible/u);
 	assert.match(html, /aria-live=/u);
 	assert.match(html, /role="tablist"/u);
-	// 绿蓝毛玻璃：画布渐变 + 三档玻璃填充 + 真模糊，不允许 text-shadow 与 100vw。
-	assert.match(html, /--canvas-fill:[^;]*radial-gradient/u);
-	assert.match(html, /--glass-raise: linear-gradient/u);
+	// 玄银表面使用渐变磨砂玻璃，协作节点保留独立的釉面层与白瓷主节点。
+	assert.match(html, /--canvas-fill:\s*radial-gradient/u);
+	assert.match(html, /--glass-1:\s*rgb\(/u);
+	assert.match(html, /--glass-card:\s*linear-gradient/u);
 	assert.match(html, /backdrop-filter: blur\(var\(--blur-panel\)\)/u);
 	assert.doesNotMatch(html, /text-shadow|transition:\s*all|100vw/iu);
 	// 协作图整合：真实通信元数据、nonce 脚本，复用原详情与控制。
@@ -694,37 +701,36 @@ test("Workbench HTML is self-contained, observer-plus-model-thinking-switcher, s
 	assert.match(html, /id="panel-close"/u);
 	assert.match(html, /id="selected-role-full" class="role-detail-full"/u);
 	assert.match(html, /byId\("selected-role-full"\)\.textContent = member\.role/u);
-	assert.match(html, /\.panel-tabs \{[\s\S]*?repeat\(2, minmax\(0, 1fr\)\)/u);
+	// 页签是 Material 下划线式：左对齐、页签条自带底线，指示条单独一个元素。
+	assert.match(html, /\.panel-tabs \{[^}]*border-bottom: 1px solid var\(--line\)/u);
+	assert.match(html, /<span id="tab-indicator" class="tab-indicator" aria-hidden="true"><\/span>/u);
 	// 详情栏加宽到 30–34rem，占位滚动标签不再存在。
-	assert.match(html, /minmax\(30rem, 34rem\)/u);
+	// 协作图视图里详情栏浮在画布右侧：560px 或 44vw。
+	assert.match(html, /body\[data-view="graph"\]\[data-panel="open"\] \.member-panel \{ position: fixed;[\s\S]*?width: min\(560px, 44vw\)/u);
 	assert.doesNotMatch(html, /panel-scroll-label/u);
 	assert.match(html, /body\[data-view="graph"\] \.panes::-webkit-scrollbar \{ width: 8px; \}/u);
 	assert.match(html, /id="panel-panes" class="panes"/u);
-	assert.match(html, /body\[data-view="graph"\] \.panes::before[\s\S]*position: fixed/u);
-	assert.match(html, /--detail-scrollbar-thumb-top/u);
-	assert.match(html, /panelPanes\.addEventListener\("scroll", syncDetailScrollbar/u);
-	assert.match(html, /window\.addEventListener\("resize", syncDetailScrollbar/u);
-	assert.match(html, /document\.addEventListener\("scroll", syncDetailScrollbar, \{ passive: true, capture: true \}/u);
-	assert.match(html, /new ResizeObserver\(syncDetailScrollbar\)/u);
-	assert.match(html, /for \(const element of panelPanes\.children\) detailScrollbarObserver\.observe\(element\)/u);
-	assert.doesNotMatch(html, /setInterval\([^\n]*syncDetailScrollbar/u);
+	assert.doesNotMatch(html, /--detail-scrollbar-thumb-top/u);
+	assert.doesNotMatch(html, /syncDetailScrollbar|detailScrollbarObserver/u);
 	assert.match(html, /\.member-task-text \{[\s\S]*?-webkit-line-clamp: 2;[\s\S]*?overflow: hidden;/u);
 	assert.match(html, /\.member-panel\s*\{[\s\S]*overflow:\s*hidden/u);
 	assert.match(html, /let panelReturnFocus = null;/u);
 	assert.match(html, /document\.contains\(returnFocus\)/u);
-	assert.match(html, /body\[data-view="graph"\]\[data-panel="open"\] \.member-panel \{[\s\S]*position: fixed/u);
+	assert.match(html, /body\[data-view="graph"\]\[data-panel="open"\] \.member-panel \{ position: fixed;/u);
 	assert.match(html, /\.usage-grid \{ grid-template-columns: repeat\(3, minmax\(0, 1fr\)\)/u);
 	// 用量区不报金额：头部四格（上下文/输入/输出/时长），面板第六格换成缓存命中率。
 	assert.doesNotMatch(html, /成本|money/u);
 	assert.equal((html.match(/<span class="member-metric">/gu) ?? []).length, 4);
 	assert.match(html, /\.member-metrics \{[^}]*grid-template-columns: repeat\(4, minmax\(0, 1fr\)\)/u);
-	assert.match(html, /\.member-metrics \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); row-gap: 10px; \}/u);
-	assert.match(html, /\.member-metric:nth-child\(n\+3\) \{[^}]*border-top/u);
+	// 四个指标平铺成一行：竖线只在相邻格之间、居中、不贯穿（§3.7）。
+	assert.match(html, /\.member-metric:not\(:first-child\)::before \{[^}]*width: 1px/u);
+	assert.match(html, /\.member-metric:not\(:first-child\)::before \{[^}]*height: 32px/u);
 	assert.equal((html.match(/<div class="usage-item">/gu) ?? []).length, 6);
 	assert.match(html, /<span class="usage-label">缓存命中率<\/span><strong id="usage-hit" class="usage-value">—<\/strong>/u);
 	assert.match(html, /\/\/ 出处：pi dist\/modes\/interactive\/components\/footer\.js/u);
 	assert.doesNotMatch(html, /Intl\.NumberFormat\(undefined, \{ style: "currency"/u);
-	assert.match(html, /byId\("usage-turns"\)\.textContent = number\.format\(/u);
+	// 数字统一走 setMetric：值真变了才写，并且带一次上浮淡入（§4.5）。
+	assert.match(html, /setMetric\("usage-turns", number\.format\(/u);
 	assert.match(html, /\$\{formatTokens\(tokens\)\} \/ \$\{formatTokens\(contextWindow\)\} tokens/u);
 	assert.match(html, /window\.CollaborationGraph\.create\(graphRoot/u);
 	assert.match(html, /nonce: scriptNonce/u);
@@ -749,19 +755,22 @@ test("Workbench HTML is self-contained, observer-plus-model-thinking-switcher, s
 	assert.match(html, /cancelTaskHoverOpen/u);
 	// 涌动与流光周期：@keyframes cg-wave / cg-wave-glow / cg-wave-head 均为 240 周期，与各层 stroke-dasharray 总和严格相等
 	const graphSource = await readFile(new URL("./collaboration-graph.js", import.meta.url), "utf8");
-	assert.match(graphSource, /stroke-dasharray:28 212/u);
-	assert.match(graphSource, /stroke-dasharray:12 228/u);
-	assert.match(graphSource, /stroke-dasharray:2 238/u);
+	assert.match(graphSource, /stroke-dasharray:48 192/u);
+	assert.match(graphSource, /stroke-dasharray:16 224/u);
+	assert.match(graphSource, /stroke-dasharray:3 237/u);
 	assert.match(graphSource, /from \{ stroke-dashoffset:240; \} to \{ stroke-dashoffset:0; \}/u);
 	assert.match(graphSource, /@keyframes cg-wave-glow \{ from \{ stroke-dashoffset:224; \} to \{ stroke-dashoffset:-16; \} \}/u);
 	assert.match(graphSource, /@keyframes cg-wave-head \{ from \{ stroke-dashoffset:214; \} to \{ stroke-dashoffset:-26; \} \}/u);
 	assert.match(graphSource, /G27XLEO_spotty-chipmunk-84\.html/u);
-	assert.match(html, /stroke-dasharray:\s*28 212;/u);
-	assert.match(html, /stroke-dasharray:\s*12 228;/u);
-	assert.match(html, /stroke-dasharray:\s*2 238;/u);
+	assert.match(html, /stroke-dasharray:\s*48 192;/u);
+	assert.match(html, /stroke-dasharray:\s*16 224;/u);
+	assert.match(html, /stroke-dasharray:\s*3 237;/u);
 	// 两种视图共用同一套页签，旧的 stream-grid 双列布局彻底退场。
 	assert.doesNotMatch(html, /stream-grid/u);
-	// 窄屏顶栏允许换行，避免视图按钮覆盖品牌文字。
+	// 手机保留手机顶栏；半屏桌面缩紧品牌和导航尺寸，仍维持一行桌面导航。
+	assert.match(html, /@media \(max-width: 480px\)/u);
+	assert.match(html, /@media \(min-width: 481px\) and \(max-width: 720px\)[\s\S]*?grid-template-columns: minmax\(0, 94px\) minmax\(0, 1fr\) auto;[\s\S]*?grid-template-rows: 38px/u);
+	assert.match(html, /window\.matchMedia\("\(max-width: 480px\)"\)/u);
 	assert.match(html, /\.topbar \{[^}]*flex-wrap: wrap/u);
 });
 
@@ -769,13 +778,16 @@ test("群聊视图 HTML 契约：三个视图 tab、channel- id、CSP 禁止项�
 	const html = await readFile(new URL("./web-dashboard.html", import.meta.url), "utf8");
 	// 顶部视图切换：协作图 / 工作面板 / 群聊三选一，默认仍落在协作图。
 	assert.match(html, /<div class="view-switch" role="group" aria-label="视图切换">/u);
-	assert.match(html, /id="view-graph"[^>]*aria-pressed="true">协作图</u);
-	assert.match(html, /id="view-workbench"[^>]*aria-pressed="false">工作面板</u);
-	assert.match(html, /id="view-channel"[^>]*aria-pressed="false">群聊</u);
+	// 分段按钮：图标在文字前（§3.2），按压态写在 aria-pressed 上。
+	assert.match(html, /id="view-graph"[^>]*aria-pressed="true"><svg class="icon view-icon"[^>]*><use href="#i-graph"\/><\/svg>协作图</u);
+	assert.match(html, /id="view-workbench"[^>]*aria-pressed="false"><svg class="icon view-icon"[^>]*><use href="#i-board"\/><\/svg>工作面板</u);
+	assert.match(html, /id="view-channel"[^>]*aria-pressed="false"><svg class="icon view-icon"[^>]*><use href="#i-chat"\/><\/svg>群聊</u);
+	// 滑动拇指：分段容器里一个 aria-hidden 的空 span，脚本写它的位移与宽度。
+	assert.match(html, /<span id="view-thumb" class="view-thumb" aria-hidden="true"><\/span>/u);
 	// 群聊视图自身：容器、消息流、计数、空态。
 	assert.match(html, /<section id="channel-view" class="channel-view" aria-labelledby="channel-title">/u);
 	assert.match(html, /<h2 id="channel-title" class="channel-title">群聊<\/h2>/u);
-	assert.match(html, /<span id="channel-count" class="channel-count">0 条发言<\/span>/u);
+	assert.match(html, /<span id="channel-count" class="channel-count">0 条<\/span>/u);
 	assert.match(html, /<div id="channel-list" class="channel-list" role="log" aria-live="off" aria-label="群聊消息" tabindex="0">/u);
 	assert.match(html, /<p id="channel-empty" class="channel-empty">还没有人发言/u);
 	// 显隐由 body[data-view] 驱动，新增视图不靠脚本改 display。
@@ -784,10 +796,11 @@ test("群聊视图 HTML 契约：三个视图 tab、channel- id、CSP 禁止项�
 	assert.match(html, /body\[data-view="channel"\] \.workbench \{ grid-template-columns: minmax\(0, 1fr\); \}/u);
 	// 正文保留换行；@提及与答复各有自己的样式钩子（成员中性、@leader 与 leader 帖用强调色）。
 	assert.match(html, /\.channel-text \{[^}]*white-space: pre-wrap/u);
-	assert.match(html, /\.channel-mention \{[^}]*background: var\(--color-primary-soft\)/u);
-	assert.match(html, /\.channel-mention--leader \{[^}]*color: var\(--color-emphasis\)/u);
-	assert.match(html, /\.channel-post\[data-kind="answer"\] \{/u);
-	assert.match(html, /\.channel-post\[data-author="leader"\] \{ border-inline-start-color: var\(--color-emphasis\); \}/u);
+	assert.match(html, /\.channel-mention \{[^}]*background: rgb\(200 208 220 \/ 0\.12\)/u);
+	assert.match(html, /\.channel-mention--leader \{[^}]*background: rgb\(244 246 250 \/ 0\.18\)/u);
+	assert.match(html, /\.channel-post\[data-kind="answer"\] \.channel-text \{ color: var\(--ink-2\); \}/u);
+	// 单侧色条全部删除（§1）：leader 帖的身份由白瓷头像承担。
+	assert.doesNotMatch(html, /border-inline-start-color|border-left: 2px solid var\(--status/u);
 	// 渲染只拼 DOM 节点，不拼 HTML 串：提及/答复/作者身份都写在属性与类名上。
 	assert.match(html, /article\.dataset\.kind = post\.kind === "answer" \? "answer" : "post";/u);
 	assert.match(html, /article\.dataset\.author = channelPostIsLeader\(post\) \? "leader" : "member";/u);
@@ -828,9 +841,13 @@ test("群聊提及切分只认服务端 mentions，并守住与 parseMentions �
 			className: "",
 			classList: { add: (name: string) => { el.className = [el.className, name].filter(Boolean).join(" "); } },
 			dataset: {},
+			attributes: {} as Record<string, string>,
 			childNodes: [],
 			title: "",
 			dateTime: "",
+			setAttribute(key: string, value: string) {
+				el.attributes[key] = value;
+			},
 			append(...kids: any[]) {
 				el.childNodes.push(...kids);
 			},
@@ -843,7 +860,8 @@ test("群聊提及切分只认服务端 mentions，并守住与 parseMentions �
 		});
 		return el;
 	};
-	const shimDocument = { createElement: (tag: string) => shimElement(tag), createTextNode: (value: string) => shimText(value) };
+	// 答复帖的 reply 图标走 SVG 雪碧，所以 shim 也要提供 createElementNS。
+	const shimDocument = { createElement: (tag: string) => shimElement(tag), createElementNS: (_ns: string, tag: string) => shimElement(tag), createTextNode: (value: string) => shimText(value) };
 	const { buildChannelPost, mentionSegments } = new Function("document", `"use strict";\n${source}`)(shimDocument) as {
 		buildChannelPost: (post: any) => any;
 		mentionSegments: (text: string, mentions: string[] | undefined) => Array<{ text: string; mention: string | null }>;
@@ -885,16 +903,23 @@ test("群聊提及切分只认服务端 mentions，并守住与 parseMentions �
 	assert.equal(answer.tagName, "ARTICLE");
 	assert.equal(answer.className, "channel-post");
 	assert.deepEqual(answer.dataset, { seq: "7", kind: "answer", author: "member" });
-	const head = answer.childNodes[0];
+	// 网格 36px 1fr：左列头像，右列内容。
+	const avatar = answer.childNodes[0];
+	assert.equal(avatar.className, "channel-avatar");
+	const avatarIcon = avatar.childNodes[0];
+	assert.equal(avatarIcon.tagName, "SVG", "成员头像用符号而不是首字母");
+	assert.equal(avatarIcon.childNodes[0].attributes.href, "#i-bot", "成员头像是机器人符号");
+	const body = answer.childNodes[1];
+	assert.equal(body.className, "channel-body");
+	const head = body.childNodes[0];
 	assert.equal(head.className, "channel-post-head");
-	assert.deepEqual(head.childNodes.map((node: any) => node.className), ["channel-seq", "channel-author", "channel-answer-tag", "channel-time"]);
-	assert.equal(head.childNodes[0].textContent, "#7");
+	assert.deepEqual(head.childNodes.map((node: any) => node.className), ["channel-answer", "channel-author", "channel-seq", "channel-time"], "答复帖第 1 行前加 reply 图标，然后作者 / #序号 / 时间");
 	assert.equal(head.childNodes[1].textContent, "coder-a");
-	assert.equal(head.childNodes[2].textContent, "答复");
+	assert.equal(head.childNodes[2].textContent, "#7");
 	assert.equal(head.childNodes[3].tagName, "TIME");
 	assert.equal(head.childNodes[3].dateTime, "2026-08-01T00:00:00.000Z");
 	assert.ok(head.childNodes[3].textContent.length > 0, "相对时间有可读标签");
-	const firstBody = answer.childNodes[1];
+	const firstBody = body.childNodes[1];
 	assert.equal(firstBody.className, "channel-text");
 	assert.equal(firstBody.textContent, "第一行\n@reviewer 请看\n@leader");
 	const marks = firstBody.childNodes.filter((node: any) => node.tagName === "MARK");
@@ -905,7 +930,9 @@ test("群聊提及切分只认服务端 mentions，并守住与 parseMentions �
 	const leader = buildChannelPost({ seq: 8, id: "p8", from: "leader", text: "开工", mentions: [], at: "2026-08-01T00:00:00.000Z", kind: "post" });
 	assert.equal(leader.dataset.author, "leader");
 	assert.equal(leader.dataset.kind, "post");
-	assert.equal(leader.childNodes[0].childNodes.length, 3, "普通帖没有答复标签");
+	const leaderAvatar = leader.childNodes[0];
+	assert.equal(leaderAvatar.childNodes[0].childNodes[0].attributes.href, "#i-crown", "@leader 的头像是冠冕符号");
+	assert.equal(leader.childNodes[1].childNodes[0].childNodes.length, 3, "普通帖没有 reply 图标，第 1 行只剩 作者 / #序号 / 时间");
 });
 
 test("usage formatters copy pi footer token steps and use last-prompt cache hit rate", async () => {
@@ -1010,8 +1037,11 @@ test("dashboard presentation CSS truncates long model names to one line instead 
 	assert.doesNotMatch(page, /\.cg-root \.cg-model-name \{[^}]*white-space:\s*normal/u, "模型名不再换行撑高卡片");
 	assert.doesNotMatch(page, /\.cg-root \.cg-model-name \{[^}]*overflow-wrap/u, "不再按任意字符断行");
 	/* 动作与角色同级（13px），工具名降为 11px 淡字，且两者都需要在展示层再声明一递。 */
-	assert.match(page, /\.cg-root \.cg-action \{[^}]*font-size:\s*var\(--text-sm\)/u, "动作与角色同为 13px");
-	assert.match(page, /\.cg-root \.cg-action-tool \{[^}]*font-size:\s*var\(--text-2xs\)/u, "工具名降为 11px");
+	assert.match(page, /\.cg-root \.cg-action \{[^}]*font-size:\s*14px/u, "当前阶段一行 14px");
+	assert.match(page, /\.cg-root \.cg-action-tool \{[^}]*font-size:\s*12px/u, "工具名降为 12px");
+	assert.match(page, /\.member-activity-detail \{[^}]*overflow-wrap:\s*anywhere/u, "最近活动详情允许长文本换行");
+	assert.match(page, /id="member-activity-stage"/u, "最近活动阶段有独立显示位置");
+	assert.match(page, /id="member-activity-detail"/u, "最近活动详情有独立显示位置");
 });
 
 test("rendered Dashboard: parallel selection, semantic colors, task hover/focus and bounded raw disclosure", async (t) => {
@@ -1022,18 +1052,40 @@ test("rendered Dashboard: parallel selection, semantic colors, task hover/focus 
 	try {
 		const html = await readFile(new URL("./web-dashboard.html", import.meta.url), "utf8");
 		await copyFile(new URL("./collaboration-graph.js", import.meta.url), join(dir, "collaboration-graph.js"));
-		const mock = `<script>window.EventSource = class extends EventTarget { static OPEN = 1; readyState = 1; constructor() { super(); window.sse = this; } }; window.fetch = async () => ({});</script>`;
+		/* 渲染检查跑在 headless --dump-dom（虚拟时间、没有合成帧）：View Transitions 的回调在这种环境里
+		 * 不会到来，Web Animations 也不会推进（元素会停在 transform 首帧），所以这里把两者都关掉，
+		 * 检查的是状态、结构与布局；FLIP / 容器变换 / 淡入穿越这些画面本身由截图核对
+		 * （after-transform-mid-1440.png 等）。 */
+		const mock = `<script>document.startViewTransition = undefined; Element.prototype.animate = () => ({ finished: Promise.resolve(), cancel() {}, finish() {}, play() {}, pause() {} }); window.EventSource = class extends EventTarget { static OPEN = 1; readyState = 1; constructor() { super(); window.sse = this; } }; window.fetch = async () => ({});</script>`;
 		const check = `<script>(async () => { try {
 			const emit = data => sse.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(data)}));
 			const $ = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)];
 			const sleep = ms => new Promise(r => setTimeout(r, ms));
-			const same = (actual, expected, label) => { if (JSON.stringify(actual) !== JSON.stringify(expected)) throw Error(label + ': ' + JSON.stringify(actual)); };
+			const same = (actual, expected, label) => { if (JSON.stringify(actual) !== JSON.stringify(expected)) throw Error(label + ': ' + JSON.stringify({actual, expected})); };
 			const raw = '[TEAM SCOPE]\\nprivate roster\\n[/TEAM SCOPE]\\n## Execution Task: task-a\\n**Objective**\\n核对 <b>原文</b>\\n## 范围\\n正文\\n**说明**\\n逐字保留\\n**Constraints**\\n- 保持\\n**Acceptance**\\n- 可读\\n**Relevant paths**\\n' + '路径\\n'.repeat(1000);
 			const members = ['a','b','c'].map((id,i) => ({ key:'t\\0'+id, team:'t', id, model:i===0?'anthropic/claude-sonnet-4-5':'test/model', thinking:i===0?'high':'low', state:{ status:i<2?'RUNNING':'IDLE', startedAt:i+1, task:i ? '复核任务 '+id : raw } }));
 			const msg = (id,status='ACCEPTED') => ({team:'t', id, from:'@leader', to:id, kind:'dispatch', status, at:Date.now()});
 			emit({kind:'bootstrap', members, leaderState:{status:'RUNNING', tools:[], model:'openai/gpt-5.4', thinking:'medium'}, communications:['a','b'].map(id => msg(id))}); sse.dispatchEvent(new Event('open'));
+			const themeToggle = $('#theme-input');
+			same(themeToggle.getAttribute('role'), 'switch', '昼夜开关暴露 switch 语义');
+			/* 没手动选过：开关位置跟着系统偏好，dataset.scheme 保持空，由 light-dark() 生效。 */
+			same(document.documentElement.dataset.scheme, undefined, '首次打开不写死主题');
+			same(themeToggle.checked, !matchMedia('(prefers-color-scheme: dark)').matches, '开关位置反映系统当前底色');
+			themeToggle.checked = false; themeToggle.dispatchEvent(new Event('change', { bubbles: true }));
+			same(localStorage.getItem('agent-team.theme'), 'dark', '拨到夜间即记住 dark');
+			same(getComputedStyle(document.documentElement).colorScheme, 'dark', '拨到夜间即渲染 dark');
+			same(themeToggle.checked, false, '开关位置反映当前底色');
+			themeToggle.checked = true; themeToggle.dispatchEvent(new Event('change', { bubbles: true }));
+			same(localStorage.getItem('agent-team.theme'), 'light', '拨到日间即记住 light');
+			same(getComputedStyle(document.documentElement).colorScheme, 'light', '拨到日间即渲染 light');
+			same(document.documentElement.dataset.scheme, 'light', '显式选择写进 dataset.scheme');
 			const leaderCard = $('.cg-node[data-leader="true"]');
 			const memberCards = all('.cg-node[data-leader="false"]');
+			same(getComputedStyle(memberCards[0]).backgroundImage.includes('linear-gradient'), true, 'member card keeps layered glass');
+			same(getComputedStyle(memberCards[0]).backdropFilter, 'blur(24px) saturate(1.6)', 'member card diffuses the canvas behind it');
+			same(getComputedStyle(memberCards[0], '::before').animationName, 'none', 'active member has no decorative edge animation');
+			same(getComputedStyle(memberCards[0]).borderRadius, '18px', 'member card uses the 18px node radius');
+			same(getComputedStyle(leaderCard).backgroundImage.startsWith('linear-gradient'), true, 'leader card keeps porcelain glaze');
 			same(leaderCard.querySelector('.cg-model-name').textContent, 'gpt-5.4', 'leader model display');
 			same(leaderCard.querySelector('.cg-model-thinking').textContent, 'medium', 'leader thinking display');
 			same(leaderCard.querySelector('.cg-model').title, 'openai/gpt-5.4 · medium', 'leader model title');
@@ -1057,19 +1109,38 @@ test("rendered Dashboard: parallel selection, semantic colors, task hover/focus 
 				return actionRect.top >= roleRect.bottom - 1 && modelRect.top >= actionRect.bottom - 1 && modelRect.bottom <= cardRect.bottom - 2;
 			}), true, 'member card layout does not clip or overlap');
 			same(leaderCard.scrollHeight <= leaderCard.clientHeight + 2, true, 'leader card does not overflow');
-			same($('.graph-hint').innerText, '点击成员展开详情，可在图内滚动。展开详情时突出所选成员，其他运行成员的连线仍会涌动；关闭详情后，并行成员的连线同等显示。涌动表示成员正在活动，不代表对方已读；加亮脉冲表示运行时已接受或已投递。', 'visible graph hint');
+			// 说明文字搬进 info 按钮的 popover（§1/§3.13），未展开时读 textContent。
+			same($('.graph-hint').textContent, '点击成员展开详情，可在图内滚动。展开详情时突出所选成员，其他运行成员的连线仍会涌动；关闭详情后，并行成员的连线同等显示。涌动表示成员正在活动，不代表对方已读；加亮脉冲表示运行时已接受或已投递。', 'graph hint text kept verbatim inside the info popover');
+			same($('.channel-hint').textContent.startsWith('团队共享聊天板'), true, 'channel hint text kept verbatim inside the info popover');
 			const cards = all('button.cg-node'), waves = () => all('.cg-flow[data-key]'), edges = all('.cg-edge');
 			same(all('.cg-edge-label').map(n => n.textContent), ['派发 · 已接受','派发 · 已接受'], 'labels');
 			const activity = () => waves().slice(0,2).map(n => [n.dataset.active, getComputedStyle(n).animationName, getComputedStyle(n).strokeOpacity]);
-			same(activity(), Array(2).fill(['true','cg-wave','0.82']), 'simultaneous motion');
+			same(activity(), Array(2).fill(['true','cg-wave','0.95']), 'simultaneous motion');
 			const layer = () => [edges[0], edges[1], ...waves().slice(0,2), ...all('.cg-ribbon').slice(0,2)];
+			// 连线的明暗交给渐变（85% → 18%），轨道自身不再调 opacity，统一 1。
 			same(layer().map(n => [n.hasAttribute('data-muted'),getComputedStyle(n).opacity]), Array(6).fill([false,'1']), 'no selection');
-			cards[0].click(); same(cards.map(n => n.getAttribute('aria-pressed')), ['true','false','false'], 'user selection');
-			same(activity(), Array(2).fill(['true','cg-wave','0.82']), 'motion survives selection');
-			same(layer().map(n => getComputedStyle(n).opacity), ['1','0.72','1','0.72','1','0.72'], 'rendered weights');
+			// 容器变换走 View Transitions：DOM 更新在回调里，等一帧再断言。
+			cards[0].click(); await sleep(80); same(cards.map(n => n.getAttribute('aria-pressed')), ['true','false','false'], 'user selection');
+			// 面板还在 450ms 的容器变换里（transform 会缩放几何测量），等它落定再量面板内容。
+			await sleep(500);
+			emit({kind:'event', memberKey:'t\\0a', event:{type:'progress', label:'执行工具', detail:'BROWSER-PROGRESS-UNIQUE-7F3A-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789'}});
+			await sleep(30);
+			same($('#member-activity').hidden, false, 'recent activity shown for selected member');
+			same($('#member-activity-stage').textContent, '执行工具', 'progress stage displayed');
+			same($('#member-activity-detail').textContent, 'BROWSER-PROGRESS-UNIQUE-7F3A-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789', 'full progress detail displayed');
+			same(getComputedStyle($('#member-activity-detail')).overflowWrap, 'anywhere', 'activity detail wraps long tokens');
+			same($('#member-activity-detail').getBoundingClientRect().height > 20, true, 'long activity detail wraps onto multiple lines');
+			same(activity(), Array(2).fill(['true','cg-wave','0.95']), 'motion survives selection');
+			// 选择后的权重落在 data-* 上（headless 无帧不推进 opacity 过渡，所以这里查属性而不是计算值）：
+			// 被选成员的归属轨保持主权重，其余运行成员降为 secondary，空闲成员 muted。
+			same(all('.cg-ribbon').map(n => [n.dataset.live, n.dataset.secondary, n.dataset.muted]), [['true', undefined, undefined], ['true', 'true', undefined], [undefined, undefined, 'true']], 'rendered weights');
 			same(waves()[2].dataset.muted,'true','idle muted');
 			const arrow = $('.cg-arrow'), edge = edges[0], shell = $('.cg-root');
-			for (const [status,token] of [['ACCEPTED','--color-flow'],['QUEUED','--cg-warn'],['FAILED','--cg-red'],['CANCELED','--cg-soft'],['INTERRUPTED','--cg-soft']]) {
+			// 连线配色收敛到规格的状态色：默认玄银，排队 warn、失败 err、取消/中断 ink-2（§3.4）。
+			// 默认连线走方向渐变（leader 侧亮、成员侧淡），排队/失败/取消才用状态色覆盖。
+			edge.dataset.status = arrow.dataset.status = 'ACCEPTED';
+			same(getComputedStyle(edge).stroke.includes('cg-link-fade'), true, 'ACCEPTED edge keeps the fade gradient');
+			for (const [status,token] of [['QUEUED','--warn'],['FAILED','--err'],['CANCELED','--ink-2'],['INTERRUPTED','--ink-2']]) {
 				edge.dataset.status = arrow.dataset.status = status; const probe = document.createElement('span'); shell.append(probe); probe.style.color = 'var('+token+')';
 				const color = getComputedStyle(probe).color; same([getComputedStyle(edge).stroke,getComputedStyle(arrow).fill],[color,color],status); probe.remove();
 			}
@@ -1107,30 +1178,41 @@ test("rendered Dashboard: parallel selection, semantic colors, task hover/focus 
 			summary.click(); await sleep(20); same(details.open, true, 'expand after focus');
 			key(document.activeElement, 'Escape'); same(pop.hidden, true, 'Escape after focus'); same(document.body.dataset.panel, 'open', 'Escape preserves panel after focus');
 			trigger.blur();
-			// 5) 新连线几何核验：单向共轨且水平切线进出卡片
+			// 5) 新连线几何核验：单向共轨；详情面板打开时画布让位，成员节点不再被面板压住
 			const ribbonA = all('.cg-ribbon').find(n => n.dataset.key === 't\\0a');
 			same(edge.getAttribute('d'), ribbonA.getAttribute('d'), 'single-direction edge aligns coaxially with ribbon');
+			const panelRect = $('#member-panel').getBoundingClientRect();
+			same(all('.cg-node').every(n => n.getBoundingClientRect().right <= panelRect.left - 8), true, 'open detail panel never covers graph nodes');
+			same(document.documentElement.scrollWidth <= innerWidth, true, 'no horizontal page overflow with the panel open');
+			// 让位后画布只剩窄列（自动转成纵向排列、切线竖直）；这里手动放开画布宽，复核宽列下仍是水平进出线。
+			const graphRoot = $('#graph-root');
+			graphRoot.style.width = '900px';
+			emit({kind:'members', members:['a','b','c'].map((id,i) => ({ key:'t\\0'+id, team:'t', id, state:{ status:i<2?'RUNNING':'IDLE', startedAt:i+1 } }))});
+			await sleep(160);
 			const cubic = /^M([-\\d.]+) ([-\\d.]+) C([-\\d.]+) ([-\\d.]+) ([-\\d.]+) ([-\\d.]+) ([-\\d.]+) ([-\\d.]+)$/u.exec(edge.getAttribute('d'));
 			same(Boolean(cubic), true, 'cubic bezier format');
 			same([Number(cubic[4]), Number(cubic[6])], [Number(cubic[2]), Number(cubic[8])], 'horizontal entry/exit tangents');
+			graphRoot.style.width = '';
+			await sleep(160);
 			// 6) uiverse 三层流光滤镜与 .cg-port 隐藏优先级实机校验
 			const glowFilter = $('#cg-platinum-glow');
 			same(glowFilter?.getAttribute('filterUnits'), 'userSpaceOnUse', 'glow filter uses userSpaceOnUse');
 			const glowA = all('.cg-flow-glow[data-key]').find(n => n.dataset.key === 't\\0a');
 			const headA = all('.cg-flow-head[data-key]').find(n => n.dataset.key === 't\\0a');
-			same([getComputedStyle(glowA).animationName, getComputedStyle(glowA).strokeOpacity], ['cg-wave-glow', '0.2'], 'glow layer anim & opacity');
-			same([getComputedStyle(headA).animationName, getComputedStyle(headA).strokeOpacity], ['cg-wave-head', '0.96'], 'head layer anim & opacity');
+			same([getComputedStyle(glowA).animationName, getComputedStyle(glowA).strokeOpacity], ['cg-wave-glow', '0.25'], 'glow layer anim & opacity');
+			same([getComputedStyle(headA).animationName, getComputedStyle(headA).strokeOpacity], ['cg-wave-head', '1'], 'head layer anim & opacity');
 			// 空闲成员 c 挂上排队派发后归属线与 .cg-port 让位隐藏，即使选中其他成员 a，.cg-port 计算样式 opacity 仍保持为 0
 			emit({kind:'communications', messages:[msg('c','QUEUED')], liveIds:[], removed:[]});
 			const portsC = all('.cg-port').filter(n => n.dataset.key === 't\\0c');
 			same(portsC.length, 2, 'idle queued member has two ports');
 			same(portsC.map(n => [n.dataset.hidden, n.dataset.muted, getComputedStyle(n).opacity]), [['true','true','0'],['true','true','0']], 'hidden port stays opacity 0 when another member is selected');
-			// 7) 窄容器里的长中英文模型名：单行省略、卡高不涨，完整 model id 留在 title 上
-			document.getElementById('graph-root').style.width = '620px';
+			// 7) 窄容器里的长中英文模型名：单行省略、卡高不涨，完整 model id 留在 title 上。
+			// 规格把成员卡定成 300 / 窄屏 100% 宽，所以这里收到 360 的紧凑单列，并让名字长到真的放不下。
+			document.getElementById('graph-root').style.width = '360px';
 			await sleep(120);
-			// 窄卡会先把角色标签折到名字下一行，卡高随内容长高；这里记下改名前的基准高，长模型名不许再撑高它
-			const baseline = all('.cg-node[data-leader="false"]').map(c => Math.round(c.getBoundingClientRect().height));
-			const longNames = ['gemini-4-carbon【神秘】', 'gemini-4-hydrogen【神秘】', 'deepseek-flash【神秘】'];
+			// 这里记下改名前的基准高，长模型名不许再撑高卡片
+			const baseline = all('.cg-node[data-leader="false"]').map(c => c.offsetHeight);
+			const longNames = ['gemini-4-carbon-ultra-experimental-preview【神秘】', 'gemini-4-hydrogen-ultra-experimental-preview【神秘】', 'deepseek-flash-ultra-experimental-preview【神秘】'];
 			emit({kind:'members', members: longNames.map((model, i) => ({ key:'t\\0' + 'abc'[i], team:'t', id:'abc'[i], model:'google/' + model, thinking:['high','xhigh','max'][i] }))});
 			emit({kind:'leader_state', state:{status:'RUNNING', tools:[], model:'google/' + longNames[0], thinking:'max'}});
 			await sleep(80);
@@ -1139,7 +1221,7 @@ test("rendered Dashboard: parallel selection, semantic colors, task hover/focus 
 			same(grown.every(c => { const cs = getComputedStyle(c.querySelector('.cg-model-name')); return cs.whiteSpace === 'nowrap' && cs.textOverflow === 'ellipsis'; }), true, 'model names stay on one line and ellipsize');
 			same(grown.some(c => { const n = c.querySelector('.cg-model-name'); return n.scrollWidth > n.clientWidth + 1; }), true, 'at least one long model name is visually truncated');
 			same(grown.every((c, i) => c.querySelector('.cg-model').title === 'google/' + longNames[i] + ' · ' + ['high','xhigh','max'][i]), true, 'long model ids stay available in the title');
-			same(grown.map(c => Math.round(c.getBoundingClientRect().height)), baseline, 'long model names no longer grow the card');
+			same(grown.map(c => c.offsetHeight), baseline, 'long model names no longer grow the card');
 			same(grown.every(c => { const model = c.querySelector('.cg-model').getBoundingClientRect(), action = c.querySelector('.cg-action').getBoundingClientRect(), card = c.getBoundingClientRect(); return action.top >= c.querySelector('.cg-role-tag').getBoundingClientRect().bottom - 1 && model.top >= action.bottom - 1 && model.bottom <= card.bottom - 1; }), true, 'role tag, action and footer model rows never overlap');
 			same(grown.every(c => { const tool = c.querySelector('.cg-action-tool'); return !tool || parseFloat(getComputedStyle(tool).fontSize) < parseFloat(getComputedStyle(c.querySelector('.cg-action')).fontSize); }), true, 'tool names stay a step below the action line');
 			const rects = grown.map(c => c.getBoundingClientRect());
